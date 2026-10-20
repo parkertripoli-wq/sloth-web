@@ -4,7 +4,7 @@
 set -u
 
 echo "========================================"
-echo "  Sloth Web 3.1  —  Linux installer"
+echo "  Sloth Web 3.2  —  Linux installer"
 echo "  Reinstalls even if an older copy is already there."
 echo "========================================"
 echo
@@ -58,27 +58,29 @@ if [ ! -x "$VPY" ]; then
   exit 1
 fi
 "$VPY" -m ensurepip --upgrade >/dev/null 2>&1 || true
-echo "Installing PyQt6, WebEngine, and requests..."
+echo "Installing PyQt6, WebEngine, requests, and image decoders..."
 "$VPY" -m pip install --upgrade pip || true
-if ! "$VPY" -m pip install PyQt6 PyQt6-WebEngine requests; then
+if ! "$VPY" -m pip install PyQt6 PyQt6-WebEngine requests pillow pillow-heif pillow-jxl-plugin; then
   echo "Module install failed. Retrying..."
   "$VPY" -m pip install --upgrade pip
-  "$VPY" -m pip install PyQt6 PyQt6-WebEngine requests || {
+  "$VPY" -m pip install PyQt6 PyQt6-WebEngine requests pillow pillow-heif pillow-jxl-plugin || {
     echo "Python modules did not install. Scroll up for the pip error."
     exit 1
   }
 fi
-"$VPY" -c "import PyQt6, PyQt6.QtWebEngineWidgets, requests; print('modules ok')" || {
+"$VPY" -c "import PyQt6, PyQt6.QtWebEngineWidgets, requests, PIL, pillow_heif, pillow_jxl; print('modules ok')" || {
   echo "Modules imported failed after install."
   exit 1
 }
 
-echo "Installing Sloth Web 3.1 over any older copy..."
+echo "Installing Sloth Web 3.2 over any older copy..."
 SRC=""
 SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo "")"
 for f in \
+  "$SCRIPT_DIR/SlothWeb-3.2.py" \
   "$SCRIPT_DIR/SlothWeb-3.1.py" \
   "$SCRIPT_DIR/bwsr.py" \
+  "$HOME/Downloads/SlothWeb-3.2.py" \
   "$HOME/Downloads/SlothWeb-3.1.py"
 do
   if [ -n "$f" ] && [ -f "$f" ]; then SRC="$f"; break; fi
@@ -92,8 +94,8 @@ else
     || curl -fL --retry 2 -o "$INSTALL_DIR/SlothWeb.py" "https://raw.githubusercontent.com/parkertripoli-wq/sloth-web/main/bwsr.py" || true
 fi
 if [ ! -s "$INSTALL_DIR/SlothWeb.py" ]; then
-  echo "Could not find Sloth Web 3.1."
-  echo "Put SlothWeb-3.1.py in the same folder as this installer and run it again."
+  echo "Could not find Sloth Web 3.2."
+  echo "Put SlothWeb-3.2.py in the same folder as this installer and run it again."
   exit 1
 fi
 curl -fsSL -o "$INSTALL_DIR/sloth_web.ico" "https://raw.githubusercontent.com/parkertripoli-wq/sloth-web/main/sloth_web.ico" || true
@@ -118,7 +120,7 @@ cat > "$HOME/.local/share/applications/sloth-web.desktop" <<EOF
 [Desktop Entry]
 Version=1.0
 Name=Sloth Web
-Comment=Sloth Web Browser 3.1
+Comment=Sloth Web Browser 3.2
 Exec=$INSTALL_DIR/SlothWeb.sh
 Path=$INSTALL_DIR
 Icon=$INSTALL_DIR/sloth_web.ico
