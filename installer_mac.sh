@@ -1,12 +1,12 @@
 #!/bin/bash
-# Sloth Web 3.1 — macOS installer (.sh)
+# Sloth Web 3.2 — macOS installer (.sh)
 # Do NOT double-click this file (Finder opens TextEdit).
 # In Terminal:
 #   chmod +x installer_mac.sh && ./installer_mac.sh
 set -u
 
 echo "========================================"
-echo "  Sloth Web 3.1  —  macOS installer"
+echo "  Sloth Web 3.2  —  macOS installer"
 echo "  Reinstalls even if an older copy is already there."
 echo "  This file is installer_mac.sh — run it in Terminal."
 echo "========================================"
@@ -69,29 +69,31 @@ if [ ! -x "$VPY" ]; then
   exit 1
 fi
 "$VPY" -m ensurepip --upgrade >/dev/null 2>&1 || true
-echo "Installing PyQt6, WebEngine, and requests..."
+echo "Installing PyQt6, WebEngine, requests, and image decoders..."
 "$VPY" -m pip install --upgrade pip || true
-if ! "$VPY" -m pip install PyQt6 PyQt6-WebEngine requests; then
+if ! "$VPY" -m pip install PyQt6 PyQt6-WebEngine requests pillow pillow-heif pillow-jxl-plugin; then
   echo "Module install failed. Retrying..."
   "$VPY" -m pip install --upgrade pip
-  "$VPY" -m pip install PyQt6 PyQt6-WebEngine requests || {
+  "$VPY" -m pip install PyQt6 PyQt6-WebEngine requests pillow pillow-heif pillow-jxl-plugin || {
     echo "Python modules did not install. Scroll up for the pip error."
     read -r -p "Press Return to close..."
     exit 1
   }
 fi
-"$VPY" -c "import PyQt6, PyQt6.QtWebEngineWidgets, requests; print('modules ok')" || {
+"$VPY" -c "import PyQt6, PyQt6.QtWebEngineWidgets, requests, PIL, pillow_heif, pillow_jxl; print('modules ok')" || {
   echo "Modules imported failed after install."
   read -r -p "Press Return to close..."
   exit 1
 }
 
-echo "Installing Sloth Web 3.1 over any older copy..."
+echo "Installing Sloth Web 3.2 over any older copy..."
 SRC=""
 SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo "")"
 for f in \
+  "$SCRIPT_DIR/SlothWeb-3.2.py" \
   "$SCRIPT_DIR/SlothWeb-3.1.py" \
   "$SCRIPT_DIR/bwsr.py" \
+  "$HOME/Downloads/SlothWeb-3.2.py" \
   "$HOME/Downloads/SlothWeb-3.1.py"
 do
   if [ -n "$f" ] && [ -f "$f" ]; then SRC="$f"; break; fi
@@ -105,8 +107,8 @@ else
     || curl -fL --retry 2 -o "$INSTALL_DIR/SlothWeb.py" "https://raw.githubusercontent.com/parkertripoli-wq/sloth-web/main/bwsr.py" || true
 fi
 if [ ! -s "$INSTALL_DIR/SlothWeb.py" ]; then
-  echo "Could not find Sloth Web 3.1."
-  echo "Put SlothWeb-3.1.py in the same folder as installer_mac.sh and run it again."
+  echo "Could not find Sloth Web 3.2."
+  echo "Put SlothWeb-3.2.py in the same folder as installer_mac.sh and run it again."
   read -r -p "Press Return to close..."
   exit 1
 fi
@@ -136,8 +138,8 @@ EOF
   <key>CFBundleName</key><string>Sloth Web</string>
   <key>CFBundleDisplayName</key><string>Sloth Web</string>
   <key>CFBundleIdentifier</key><string>me.slothweb.browser</string>
-  <key>CFBundleVersion</key><string>3.1</string>
-  <key>CFBundleShortVersionString</key><string>3.1</string>
+  <key>CFBundleVersion</key><string>3.2</string>
+  <key>CFBundleShortVersionString</key><string>3.2</string>
   <key>CFBundleExecutable</key><string>Sloth Web</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
