@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Sloth Web Browser 3.1 — complete desktop browser in one file.
+Sloth Web Browser 3.2 — complete desktop browser in one file.
 
 This is the full native app (PyQt6 + Chromium / QtWebEngine): tabs, ad block,
 bookmarks, passwords, arcade, extensions, PWA mode, sloth:// pages, and the rest.
@@ -8,7 +8,7 @@ bookmarks, passwords, arcade, extensions, PWA mode, sloth:// pages, and the rest
 Save this file as SlothWeb.py.
 
 Install once:
-    python -m pip install PyQt6 PyQt6-WebEngine requests
+    python -m pip install PyQt6 PyQt6-WebEngine requests pillow pillow-heif pillow-jxl-plugin
 
 Optional on Windows (toasts / shortcuts):
     python -m pip install pywin32 win10toast
@@ -31,6 +31,7 @@ from email.mime.text import MIMEText
 import struct
 import zipfile
 import io
+import csv
 import shutil
 import requests
 import re
@@ -41,10 +42,9 @@ import time
 import threading
 import sqlite3
 import glob
-import platform
+import xml.etree.ElementTree as ET
 
-__version__ = "3.1"
-__version__ = "3.1"
+__version__ = "3.2"
 
 SHORTCUTS = [
     ("New tab", "Ctrl + T"),
@@ -57,6 +57,7 @@ SHORTCUTS = [
     ("Last tab", "Ctrl + 9"),
     ("Focus address bar", "Ctrl + L"),
     ("Find in page", "Ctrl + F"),
+    ("YouTube transcript find", "Ctrl + F on a video"),
     ("Reload", "F5  /  Ctrl + R"),
     ("Back", "Alt + Left"),
     ("Forward", "Alt + Right"),
@@ -81,12 +82,21 @@ SHORTCUTS = [
     ("Translate selection", "Alt + Shift + T"),
     ("Picture in picture", "Ctrl + Alt + P"),
     ("Zen compact", "Ctrl + Shift + Z"),
+    ("Zen vertical tabs", "Ctrl + Alt + V"),
     ("Duplicate tab", "Ctrl + Alt + D"),
     ("Pin tab", "Ctrl + Shift + D"),
     ("Mute tab", "Ctrl + Shift + M"),
     ("Summarise page", "Ctrl + Alt + S"),
     ("Organise tabs", "Ctrl + Alt + O"),
     ("Mail", "Ctrl + Shift + O"),
+    ("Video transcript", "Ctrl + Shift + Y"),
+    ("Reading list", "Ctrl + Shift + G"),
+    ("Notes", "Ctrl + Shift + N"),
+    ("Speak page", "Ctrl + Alt + A"),
+    ("Collections", "Ctrl + Alt + C"),
+    ("Feeds", "Ctrl + Alt + F"),
+    ("Save layout", "Ctrl + Alt + L"),
+    ("Annotate page", "Ctrl + Alt + N"),
     ("DevTools", "Ctrl + Shift + I"),
     ("View source", "Ctrl + U"),
 ]
@@ -124,7 +134,7 @@ from PyQt6.QtWidgets import (QMainWindow, QToolBar, QLineEdit,
                              QCheckBox, QLabel, QDockWidget, QStyle, QTreeWidget,
                              QTreeWidgetItem, QSplitter, QScrollArea, QGraphicsOpacityEffect,
                              QGraphicsDropShadowEffect, QFrame, QSizePolicy)
-from PyQt6.QtGui import QIcon, QPalette, QColor, QCursor, QAction, QPixmap, QMovie, QShortcut, QKeySequence, QImage, QGuiApplication
+from PyQt6.QtGui import QIcon, QPalette, QColor, QCursor, QAction, QPixmap, QMovie, QShortcut, QKeySequence, QImage, QGuiApplication, QPainter, QPen, QFont
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
 # WebEngine MUST be imported after AA_ShareOpenGLContexts on Windows or it exits with no traceback.
@@ -264,23 +274,40 @@ IP_CHECK_HINTS = (
     "wtfismyip", "api.ip", "ip.seeip", "ip-api.com", "l2.io",
 )
 
+_MAIN_PROFILE = None
+
+def sloth_profile():
+    """Named persistent profile so Google/YouTube cookies survive a restart."""
+    global _MAIN_PROFILE
+    if _MAIN_PROFILE is not None:
+        return _MAIN_PROFILE
+    storage = os.path.join(os.path.expanduser("~"), ".sloth_web", "profile_data")
+    os.makedirs(storage, exist_ok=True)
+    try:
+        _MAIN_PROFILE = QWebEngineProfile("sloth_main")
+    except Exception:
+        _MAIN_PROFILE = QWebEngineProfile.defaultProfile()
+    try:
+        _MAIN_PROFILE.setPersistentStoragePath(storage)
+        _MAIN_PROFILE.setCachePath(os.path.join(storage, "cache"))
+        _MAIN_PROFILE.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.AllowPersistentCookies)
+        _MAIN_PROFILE.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
+        _MAIN_PROFILE.setHttpCacheMaximumSize(250 * 1024 * 1024)
+    except Exception:
+        pass
+    return _MAIN_PROFILE
+
 def persist_default_profile():
-    profile = QWebEngineProfile.defaultProfile()
-    storage_path = os.path.join(os.path.expanduser("~"), ".sloth_web", "profile_data")
-    os.makedirs(storage_path, exist_ok=True)
-    profile.setPersistentStoragePath(storage_path)
-    profile.setCachePath(os.path.join(storage_path, "cache"))
-    profile.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.AllowPersistentCookies)
+    profile = sloth_profile()
     try:
-        profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
+        extra = QWebEngineProfile.defaultProfile()
+        storage = os.path.join(os.path.expanduser("~"), ".sloth_web", "profile_data")
+        extra.setPersistentStoragePath(storage)
+        extra.setCachePath(os.path.join(storage, "cache"))
+        extra.setPersistentCookiesPolicy(QWebEngineProfile.PersistentCookiesPolicy.AllowPersistentCookies)
+        extra.setHttpCacheType(QWebEngineProfile.HttpCacheType.DiskHttpCache)
     except Exception:
         pass
-    try:
-        if hasattr(profile, "isOffTheRecord") and profile.isOffTheRecord():
-            pass
-    except Exception:
-        pass
-    profile.setHttpCacheMaximumSize(1024 * 1024 * 250)
     return profile
 
 SLOTH_WINDOWS = []
@@ -617,6 +644,58 @@ class ConfigManager:
         self.config[key] = value
         self.save()
 
+def pip_python():
+    exe = sys.executable or "python"
+    if os.path.basename(exe).lower() == "pythonw.exe":
+        console = os.path.join(os.path.dirname(exe), "python.exe")
+        if os.path.exists(console):
+            return console
+    return exe
+
+
+RUNTIME_PACKAGES = (
+    ("requests", "requests"),
+    ("pillow", "PIL"),
+    ("pillow-heif", "pillow_heif"),
+    ("pillow-jxl-plugin", "pillow_jxl"),
+)
+
+
+def missing_runtime_packages():
+    import importlib.util
+    missing = []
+    for pip_name, mod in RUNTIME_PACKAGES:
+        if importlib.util.find_spec(mod) is None:
+            missing.append(pip_name)
+    return missing
+
+
+def pip_install_command(packages):
+    cmd = [pip_python(), "-m", "pip", "install", "--disable-pip-version-check", *packages]
+    in_venv = getattr(sys, "prefix", "") != getattr(sys, "base_prefix", sys.prefix)
+    if not in_venv:
+        cmd.insert(4, "--user")
+    return cmd
+
+
+class RuntimeDeps(QThread):
+    finished_msg = pyqtSignal(str)
+
+    def __init__(self, packages):
+        super().__init__()
+        self.packages = list(packages)
+
+    def run(self):
+        if not self.packages:
+            self.finished_msg.emit("")
+            return
+        try:
+            subprocess.check_call(pip_install_command(self.packages), timeout=300)
+            self.finished_msg.emit("Installed " + ", ".join(self.packages))
+        except Exception as e:
+            self.finished_msg.emit("Could not install " + ", ".join(self.packages) + ". Re-run the installer. " + str(e)[:180])
+
+
 class UpdateManager:
     """Replace this .py from GitHub. Does not use the browser download box."""
 
@@ -668,7 +747,7 @@ class UpdateManager:
             reply = QMessageBox.question(
                 self.parent,
                 "Update Available",
-                "A newer Sloth Web is on GitHub.\nInstall it and restart?",
+                "Sloth Web 3.2 (or newer) is on GitHub.\nReplace this copy and restart?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
@@ -715,6 +794,10 @@ class UpdateManager:
             return
         self.parent.log(f"Updated {os.path.basename(dest)}. Restarting.", notify=True)
         python = sys.executable
+        if sys.platform == "win32" and os.path.basename(python).lower() == "pythonw.exe":
+            console = os.path.join(os.path.dirname(python), "python.exe")
+            if os.path.exists(console):
+                python = console
         flags = 0
         if sys.platform == "win32":
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -798,6 +881,7 @@ SEARCH_ENGINES = [
     ("brave", "Brave", "https://search.brave.com/search?q={q}"),
     ("wikipedia", "Wikipedia", "https://en.wikipedia.org/w/index.php?search={q}"),
     ("local", "Local engine (beta)", None),
+    ("pages", "search.sloth", "pages://search?q={q}"),
 ]
 
 def _engine_key(name):
@@ -1832,6 +1916,268 @@ class Motion:
         anim.start()
         return cls._keep(anim)
 
+EXOTIC_IMAGE_SUFFIXES = (
+    ".jxl", ".heic", ".heif", ".hif", ".heics", ".heifs",
+    ".jp2", ".j2k", ".jpx", ".jpf", ".jpm",
+    ".tif", ".tiff", ".qoi", ".exr", ".hdr",
+    ".tga", ".pcx", ".psd", ".dds", ".jxr", ".wdp", ".hdp",
+    ".ppm", ".pgm", ".pbm", ".pnm", ".pam", ".xbm", ".xpm",
+)
+_IMAGE_CACHE = {}
+_IMAGE_LOCK = threading.Lock()
+_IMAGE_PIP_TRIED = False
+
+
+def exotic_image_url(qurl):
+    try:
+        path = (qurl.path() or "").lower()
+    except Exception:
+        path = ""
+    if any(path.endswith(ext) for ext in EXOTIC_IMAGE_SUFFIXES):
+        return True
+    try:
+        q = (qurl.query() or "").lower()
+    except Exception:
+        q = ""
+    return "format=jxl" in q or "fm=jxl" in q or "image/jxl" in q
+
+
+def raw_rgba_png(w, h, rgba):
+    import zlib
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    rows = []
+    stride = w * 4
+    for y in range(h):
+        rows.append(b"\x00" + rgba[y * stride:(y + 1) * stride])
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b"")
+
+
+def qoi_to_png(data):
+    if data[:4] != b"qoif" or len(data) < 14:
+        raise ValueError("not a QOI image")
+    w, h = struct.unpack(">II", data[4:12])
+    if w < 1 or h < 1 or w * h > 80_000_000:
+        raise ValueError("QOI size rejected")
+    p = 14
+    end = len(data)
+    index = [(0, 0, 0, 0)] * 64
+    r = g = b = 0
+    a = 255
+    out = bytearray(w * h * 4)
+    px = 0
+    total = w * h
+    while px < total and p < end:
+        byte = data[p]
+        p += 1
+        if byte == 0xFE and p + 2 < end:
+            r, g, b = data[p], data[p + 1], data[p + 2]
+            p += 3
+            run = 1
+        elif byte == 0xFF and p + 3 < end:
+            r, g, b, a = data[p], data[p + 1], data[p + 2], data[p + 3]
+            p += 4
+            run = 1
+        elif byte < 0x40:
+            r, g, b, a = index[byte]
+            run = 1
+        elif byte < 0x80:
+            r = (r + ((byte >> 4) & 3) - 2) & 255
+            g = (g + ((byte >> 2) & 3) - 2) & 255
+            b = (b + (byte & 3) - 2) & 255
+            run = 1
+        elif byte < 0xC0 and p < end:
+            dg = (byte & 0x3F) - 32
+            nxt = data[p]
+            p += 1
+            g = (g + dg) & 255
+            r = (r + dg + ((nxt >> 4) & 0x0F) - 8) & 255
+            b = (b + dg + (nxt & 0x0F) - 8) & 255
+            run = 1
+        else:
+            run = (byte & 0x3F) + 1
+        index[(r * 3 + g * 5 + b * 7 + a * 11) & 63] = (r, g, b, a)
+        for _ in range(run):
+            if px >= total:
+                break
+            o = px * 4
+            out[o:o + 4] = bytes((r, g, b, a))
+            px += 1
+    if px < total:
+        raise ValueError("QOI ended early")
+    return raw_rgba_png(w, h, bytes(out))
+
+
+def hdr_to_png(data):
+    text = data.decode("latin1", "ignore")
+    if not text.startswith("#?"):
+        raise ValueError("not an HDR image")
+    m = re.search(r"([+-])Y\s+(\d+)\s+([+-])X\s+(\d+)", text)
+    if not m:
+        raise ValueError("HDR resolution missing")
+    h = int(m.group(2))
+    w = int(m.group(4))
+    if w < 1 or h < 1 or w * h > 40_000_000:
+        raise ValueError("HDR size rejected")
+    body_at = m.end()
+    if body_at < len(data) and data[body_at:body_at + 1] == b"\n":
+        body_at += 1
+    blob = data[body_at:]
+    px = bytearray(w * h * 4)
+    pos = 0
+
+    def rgbe_to_rgba(r, g, b, e, dest, i):
+        if e == 0:
+            dest[i:i + 4] = b"\x00\x00\x00\xff"
+            return
+        scale = 2 ** (e - 128 - 8)
+        dest[i] = max(0, min(255, int(r * scale * 255)))
+        dest[i + 1] = max(0, min(255, int(g * scale * 255)))
+        dest[i + 2] = max(0, min(255, int(b * scale * 255)))
+        dest[i + 3] = 255
+
+    for y in range(h):
+        if pos + 4 <= len(blob) and blob[pos] == 2 and blob[pos + 1] == 2 and blob[pos + 2] < 128:
+            if (blob[pos + 2] << 8 | blob[pos + 3]) != w:
+                raise ValueError("HDR scanline width mismatch")
+            pos += 4
+            channels = []
+            for _c in range(4):
+                row = bytearray()
+                while len(row) < w:
+                    if pos >= len(blob):
+                        raise ValueError("HDR truncated")
+                    n = blob[pos]
+                    pos += 1
+                    if n > 128:
+                        if pos >= len(blob):
+                            raise ValueError("HDR truncated")
+                        row.extend([blob[pos]] * (n - 128))
+                        pos += 1
+                    else:
+                        row.extend(blob[pos:pos + n])
+                        pos += n
+                channels.append(row[:w])
+            for x in range(w):
+                rgbe_to_rgba(channels[0][x], channels[1][x], channels[2][x], channels[3][x], px, (y * w + x) * 4)
+        else:
+            for x in range(w):
+                if pos + 4 > len(blob):
+                    raise ValueError("HDR truncated")
+                rgbe_to_rgba(blob[pos], blob[pos + 1], blob[pos + 2], blob[pos + 3], px, (y * w + x) * 4)
+                pos += 4
+    return raw_rgba_png(w, h, bytes(px))
+
+
+def _register_image_plugins():
+    try:
+        import pillow_jxl  # noqa: F401
+    except Exception:
+        pass
+    try:
+        from pillow_heif import register_heif_opener
+        register_heif_opener()
+    except Exception:
+        pass
+
+
+def _image_extra_ready():
+    try:
+        import PIL  # noqa: F401
+        import pillow_jxl  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _install_image_packages():
+    global _IMAGE_PIP_TRIED
+    if _IMAGE_PIP_TRIED:
+        return
+    _IMAGE_PIP_TRIED = True
+    try:
+        subprocess.check_call(
+            pip_install_command(["pillow", "pillow-heif", "pillow-jxl-plugin"]),
+            timeout=300,
+        )
+    except Exception:
+        pass
+
+
+def decode_image_bytes(data):
+    if data[:4] == b"qoif":
+        return qoi_to_png(data), "image/png"
+    if data.startswith(b"#?RADIANCE") or data.startswith(b"#?RGBE"):
+        return hdr_to_png(data), "image/png"
+    try:
+        import imagecodecs
+        arr = imagecodecs.imread(io.BytesIO(data))
+        if getattr(arr, "ndim", 0) == 3:
+            from PIL import Image
+            im = Image.fromarray(arr)
+            out = io.BytesIO()
+            im.save(out, format="PNG")
+            return out.getvalue(), "image/png"
+    except Exception:
+        pass
+    _register_image_plugins()
+    try:
+        from PIL import Image, ImageSequence
+    except Exception:
+        raise ValueError("Pillow is not installed yet. Restart Sloth after the first launch finishes installing it.")
+    im = Image.open(io.BytesIO(data))
+    n = getattr(im, "n_frames", 1) or 1
+    if n > 1 and n < 400:
+        frames = [fr.convert("RGBA") for fr in ImageSequence.Iterator(im)]
+        out = io.BytesIO()
+        frames[0].save(out, format="GIF", save_all=True, append_images=frames[1:], loop=0, duration=int(im.info.get("duration") or 80))
+        return out.getvalue(), "image/gif"
+    if "A" in (im.mode or "") or getattr(im, "info", {}).get("transparency") is not None:
+        if im.mode != "RGBA":
+            im = im.convert("RGBA")
+        out = io.BytesIO()
+        im.save(out, format="PNG")
+        return out.getvalue(), "image/png"
+    if im.mode != "RGB":
+        im = im.convert("RGB")
+    out = io.BytesIO()
+    im.save(out, format="JPEG", quality=86, optimize=True)
+    return out.getvalue(), "image/jpeg"
+
+
+def _read_image_source(url):
+    if url.lower().startswith("file:"):
+        path = QUrl(url).toLocalFile()
+        if not path:
+            parsed = urllib.parse.urlparse(url)
+            path = urllib.request.url2pathname(parsed.path)
+            if os.name == "nt" and path.startswith("/") and len(path) > 2 and path[2] == ":":
+                path = path[1:]
+        with open(path, "rb") as f:
+            return f.read(40_000_001)
+    got = requests.get(url, timeout=25, headers={"User-Agent": "Mozilla/5.0 SlothWeb Image"})
+    got.raise_for_status()
+    return got.content[:40_000_001]
+
+
+def transcode_image_url(url):
+    key = hashlib.sha256(url.encode("utf-8", "ignore")).hexdigest()
+    with _IMAGE_LOCK:
+        hit = _IMAGE_CACHE.get(key)
+    if hit:
+        return hit
+    data = _read_image_source(url)
+    if len(data) > 40_000_000:
+        raise ValueError("image is over 40 MB")
+    blob, mime = decode_image_bytes(data)
+    with _IMAGE_LOCK:
+        if len(_IMAGE_CACHE) > 24:
+            _IMAGE_CACHE.clear()
+        _IMAGE_CACHE[key] = (blob, mime)
+    return blob, mime
+
+
 class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
     def __init__(self, parent):
         super().__init__(parent)
@@ -1867,6 +2213,74 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
         url = url_obj.toString().rstrip('/')
         host = url_obj.host().lower()
         path = url_obj.path().lower()
+        if host in ("img", "viewimg"):
+            q = urllib.parse.parse_qs(url_obj.query())
+            target = urllib.parse.unquote((q.get("u") or [""])[0])
+            try:
+                if not target:
+                    raise ValueError("missing image url")
+                blob, mime = transcode_image_url(target)
+                if host == "viewimg":
+                    safe = html_lib.escape(target, quote=True)
+                    src = "sloth://img?u=" + urllib.parse.quote(target, safe="")
+                    page = (
+                        "<html><head><meta charset='utf-8'><title>Image</title></head>"
+                        "<body style='margin:0;background:#111;color:#ddd;font-family:system-ui;text-align:center'>"
+                        f"<img src='{src}' style='max-width:100%;max-height:92vh;margin-top:12px'>"
+                        f"<p style='word-break:break-all;font-size:12px;opacity:.7'><a href='{safe}' style='color:#9cf'>{safe}</a></p>"
+                        "</body></html>"
+                    ).encode("utf-8")
+                    buf = QBuffer()
+                    buf.setData(page)
+                    buf.open(QIODevice.OpenModeFlag.ReadOnly)
+                    self._active_jobs[id(job)] = (buf, page)
+                    job.reply(b"text/html;charset=utf-8", buf)
+                    return
+                buf = QBuffer()
+                buf.setData(blob)
+                buf.open(QIODevice.OpenModeFlag.ReadOnly)
+                self._active_jobs[id(job)] = (buf, blob)
+                job.reply(mime.encode("ascii"), buf)
+                return
+            except Exception as e:
+                err = html_lib.escape(str(e))
+                page = (
+                    "<html><body style='font-family:system-ui;background:#111;color:#eee;padding:28px'>"
+                    "<h1>Could not show this image</h1>"
+                    "<p>Sloth decodes JPEG XL, HEIC, HEIF, TIFF, JPEG 2000, QOI, HDR, PSD, TGA and a few more, then shows them as PNG.</p>"
+                    f"<p>{err}</p><p>If this is the first time, the JPEG XL and HEIC libraries may still be installing. Try the picture again in a minute.</p>"
+                    "</body></html>"
+                ).encode("utf-8")
+                buf = QBuffer()
+                buf.setData(page)
+                buf.open(QIODevice.OpenModeFlag.ReadOnly)
+                self._active_jobs[id(job)] = (buf, page)
+                job.reply(b"text/html;charset=utf-8", buf)
+                return
+        if host == "embed":
+            q = urllib.parse.parse_qs(url_obj.query())
+            target = urllib.parse.unquote((q.get("u") or ["https://parkertrip.github.io/newtab/"])[0])
+            if not target.startswith("https://"):
+                target = "https://parkertrip.github.io/newtab/"
+            try:
+                got = requests.get(target, timeout=8, headers={"User-Agent": "SlothWeb"})
+                got.raise_for_status()
+                body = got.text
+                base = target if target.endswith("/") else target.rsplit("/", 1)[0] + "/"
+                base_tag = f"<base href='{html_lib.escape(base, quote=True)}'>"
+                if "<head" in body.lower():
+                    body = re.sub(r"(?i)<head[^>]*>", lambda m: m.group(0) + base_tag, body, count=1)
+                else:
+                    body = f"<html><head><meta charset='utf-8'>{base_tag}</head><body>{body}</body></html>"
+                data = b"\xef\xbb\xbf" + body.encode("utf-8")
+            except Exception as e:
+                data = f"<html><body style='font-family:system-ui;background:#111;color:#eee;padding:24px'><p>Could not load the home embed.</p><p><a href='{html_lib.escape(target)}'>Open it directly</a></p><p>{html_lib.escape(str(e))}</p></body></html>".encode("utf-8")
+            buf = QBuffer()
+            buf.setData(data)
+            buf.open(QIODevice.OpenModeFlag.ReadOnly)
+            self._active_jobs[id(job)] = (buf, data)
+            job.reply(b"text/html;charset=utf-8", buf)
+            return
         
         # Shared Styles for Internal Pages
         accent = self.browser.accent_color
@@ -2275,6 +2689,17 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                 </div>
             </body>
             </html>"""
+        elif host == "pages" or url == "sloth://pages":
+            html = f"""{common_head}<body><div class='container'>
+                <h1>Sloth Pages</h1>
+                <p>Pages are small sites that live in a shared list. A name like search.sloth opens as pages://search.sloth. If you type https://search.sloth, Sloth Web tries the real website first. If that site is not up, it opens the Pages version.</p>
+                <p>Each page has a name, a short description, a site address or a data page, and a picture used as the favicon.</p>
+                <div style='display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:20px;'>
+                    <a class='btn' href='pages://search.sloth'>Open search.sloth</a>
+                    <a class='btn' href='https://docs.google.com/forms/d/144eYtkVXYrL6KUqEunU_joAtKKjvAPydPCY5tZrFTKQ/viewform'>Make a page</a>
+                    <a class='btn btn-secondary' href='sloth://home'>Home</a>
+                </div>
+            </div></body></html>"""
         elif url == "sloth://home" or host == "home":
             _cfg = self.browser.config_manager.config
             _se_opts = "".join(
@@ -2328,6 +2753,7 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                         <a href='sloth://arcade' class='module-card arcade-card'><span class='tag'>Live</span><span class='module-icon'>🎮</span><span class='module-title'>Arcade Lab</span></a>
                         <a href='sloth://flags' class='module-card'><span class='module-icon'>🚩</span><span class='module-title'>Flags</span></a>
                         <a href='sloth://account' class='module-card'><span class='module-icon'>👤</span><span class='module-title'>Account</span></a>
+                        <a href='sloth://pages' class='module-card'><span class='module-icon'>📄</span><span class='module-title'>Pages</span></a>
                         <a href='sloth://spaces' class='module-card'><span class='module-icon'>🗂️</span><span class='module-title'>Spaces</span></a>
                         <a href='sloth://update' class='module-card'><span class='module-icon'>🔄</span><span class='module-title'>Update</span></a>
                     </div>
@@ -2366,7 +2792,7 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                         </div>
                     </div>
 
-                    <iframe src='https://parkertrip.github.io/newtab' sandbox='allow-scripts allow-same-origin allow-forms allow-popups' style='width:100%; height:800px; border:1px solid var(--border); border-radius:24px; margin-top:40px; background:var(--bg);'></iframe>
+                    <iframe src='sloth://embed?u=https://parkertrip.github.io/newtab/' style='width:100%; height:800px; border:1px solid var(--border); border-radius:24px; margin-top:40px; background:var(--bg);'></iframe>
 
                     <!-- Scripts -->
                     <script>
@@ -2616,9 +3042,12 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                     tog("Save browsing history", "save_history", True),
                     tog("Save search history", "save_search_history", True),
                     tog("Zen compact", "zen_compact", False),
+                    tog("Zen vertical tabs", "zen_vertical_tabs", True),
+                    tog("Vertical tabs compact icons", "zen_vertical_compact", False),
                     tog("Ad blocker", "ad_block_enabled", True),
                     tog("Block trackers", "block_trackers", True),
                     tog("Spoof IP lookups", "mask_ip", False),
+                    tog("Decode JPEG XL, HEIC, TIFF and more", "decode_exotic_images", True),
                     tog("Show status bar", "show_status", True),
                     tog("Show bookmarks bar", "show_bookmarks_bar", False),
                     tog("Restore tabs on launch", "restore_session", True),
@@ -2835,6 +3264,7 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                 nm = sp.get("name", sid)
                 ic = sp.get("icon", "🗂️")
                 cards += f"<a href='sloth://open-space?n={urllib.parse.quote(sid)}' class='module-card'><span class='module-icon'>{ic}</span><span class='module-title'>{nm}</span></a>"
+                cards += f"<a href='sloth://share-space?n={urllib.parse.quote(sid)}' class='module-card' style='min-height:auto;padding:10px;'><span class='module-title'>Share {nm}</span></a>"
                 if sid not in ("personal", "work", "finance", "social"):
                     cards += f"<a href='sloth://delete-space?n={urllib.parse.quote(sid)}' class='module-card' style='min-height:auto;padding:10px;'><span class='module-title'>Remove {nm}</span></a>"
             html = f"""{common_head}<body><div class='container'><h1>Spaces</h1>
@@ -2866,6 +3296,19 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
             name = space_id(urllib.parse.parse_qs(url_obj.query()).get("n", ["personal"])[0])
             QTimer.singleShot(80, lambda n=name: self.browser.open_space_safe(n))
             html = "<html><head><meta http-equiv='refresh' content='0; url=sloth://home'></head></html>"
+        elif host == "share-space" or url.startswith("sloth://share-space"):
+            sid = space_id(urllib.parse.parse_qs(url_obj.query()).get("n", [""])[0])
+            link = self.browser.make_space_share_link(sid)
+            safe = html_lib.escape(link)
+            html = f"{common_head}<body><div class='container'><h1>Share space</h1><p>Send this link. Anyone on Sloth Web can open it.</p><div class='card' style='word-break:break-all;font-family:monospace;padding:16px;'>{safe}</div><p><a class='btn' href='{safe}'>Open this link here</a></p><div style='margin-top:40px;'><a href='sloth://spaces' class='btn btn-secondary'>← Spaces</a></div></div></body></html>"
+            try:
+                QApplication.clipboard().setText(link)
+                self.browser.log("Share link copied", notify=True)
+            except Exception:
+                pass
+        elif host.startswith("sharespace") or url.startswith("sloth://sharespace"):
+            QTimer.singleShot(60, lambda u=url: self.browser.import_shared_space(u))
+            html = f"{common_head}<body><div class='container'><h1>Opening shared space</h1><p>Tabs from the link are being added.</p><a href='sloth://spaces' class='btn'>Spaces</a></div></body></html>"
         elif url == "sloth://help" or host == "help":
             html = f"{common_head}<body><div class='container'><h1>Help & Shortcuts</h1><p>These work from any page. Open this list any time at sloth://help.</p><div class='shortcut-list'>{shortcut_cards()}</div><div style='margin-top:40px;'><a href='sloth://start' class='btn btn-secondary'>Setup</a> <a href='sloth://home' class='btn btn-secondary'>← Home</a></div></div></body></html>"
         elif url == "sloth://about" or host == "about":
@@ -3150,8 +3593,11 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
             self.browser.password_manager.add_passkey(q.get("s", [""])[0] or "site", q.get("u", [""])[0])
             html = "<html><body><script>window.location.href='sloth://passwords'</script></body></html>"
         elif url == "sloth://export":
-            self.browser.export_data()
-            html = "<html><body><script>window.location.href='sloth://settings'</script></body></html>"
+            QTimer.singleShot(0, self.browser.export_data)
+            html = "<html><body><script>window.location.href='sloth://start'</script></body></html>"
+        elif url == "sloth://export-html":
+            QTimer.singleShot(0, self.browser.export_bookmarks_html)
+            html = "<html><body><script>window.location.href='sloth://start'</script></body></html>"
         elif url == "sloth://import":
             self.browser.import_data()
             html = "<html><body><script>window.location.href='sloth://start'</script></body></html>"
@@ -3420,9 +3866,10 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                     <div style='display:grid; grid-template-columns: 1fr 1fr; gap:30px; width:100%;'>
                         <div class='card' style='display:block;'>
                             <h2 style='color:var(--accent);'>1. Data Backup (.sw)</h2>
-                            <p>Export all your bookmarks, passwords, and history to a single <b>.sw</b> file. You can import it later to restore your grid.</p>
-                            <div style='display:flex; gap:10px; margin-top:10px;'>
+                            <p>Export a Sloth <b>.sw</b> backup, or a bookmarks HTML file Chrome / Edge / Firefox / Brave can import.</p>
+                            <div style='display:flex; gap:10px; margin-top:10px; flex-wrap:wrap;'>
                                 <a href='sloth://export' class='btn' style='background:var(--accent); flex:1;'>📤 Export .sw File</a>
+                                <a href='sloth://export-html' class='btn' style='background:var(--accent); flex:1;'>🌐 Bookmarks HTML</a>
                                 <a href='sloth://import' class='btn' style='background:#666; flex:1;'>📥 Import .sw File</a>
                             </div>
                         </div>
@@ -3463,7 +3910,7 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                                     <option value='bing' {"selected" if engine == "bing" else ""}>Bing</option>
                                     <option value='ddg' {"selected" if engine in ("ddg","duckduckgo") else ""}>DuckDuckGo</option>
                                     <option value='brave' {"selected" if engine == "brave" else ""}>Brave</option>
-                                    <option value='local' {"selected" if engine == "local" else ""}>Local engine (beta)</option>
+                                    <option value='pages' {"selected" if engine == "pages" else ""}>search.sloth</option>
                                 </select>
                             </div>
                         </div>
@@ -3531,6 +3978,8 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                 try:
                     if key == "zen_compact":
                         self.browser.apply_zen_compact()
+                    elif key in ("zen_vertical_tabs", "zen_vertical_compact"):
+                        self.browser.apply_vertical_tabs()
                     elif key == "combined_chrome":
                         self.browser.apply_combined_chrome()
                     elif key == "html_only":
@@ -3542,6 +3991,11 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                         self.browser.set_tracker_block(bool(val))
                     elif key == "mask_ip":
                         self.browser.set_mask_ip(bool(val))
+                    elif key == "decode_exotic_images":
+                        try:
+                            self.browser.ad_interceptor.decode_images = bool(val)
+                        except Exception:
+                            pass
                     elif key == "show_bookmarks_bar":
                         self.browser.config_manager.set("bm_bar_user_picked", True)
                         self.browser.refresh_bookmarks_bar()
@@ -3835,7 +4289,7 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                        f"</div></body></html>"
         
         if html:
-            data = html.encode('utf-8')
+            data = b"\xef\xbb\xbf" + html.encode('utf-8')
             buf = QBuffer()
             buf.setData(data)
             buf.open(QIODevice.OpenModeFlag.ReadOnly)
@@ -3849,9 +4303,221 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
             
             job.destroyed.connect(cleanup)
             # Use bytes for content type in PyQt6
-            job.reply(b"text/html", buf)
+            job.reply(b"text/html;charset=utf-8", buf)
         else:
             job.fail(QWebEngineUrlRequestJob.Error.UrlInvalid)
+
+
+PAGES_SHEET_CSV = "https://docs.google.com/spreadsheets/d/1LMhLQ31ZYVoK9g6Kroa0UmGTkWsEHt4-uHEyUpP9a4Y/export?format=csv&gid=865783727"
+_PAGES_CACHE = {"at": 0, "rows": []}
+
+
+def _pages_abs(value):
+    v = (value or "").strip()
+    if not v:
+        return ""
+    low = v.lower()
+    if low.startswith(("http://", "https://", "data:", "pages://", "sloth://", "file:")):
+        return v
+    return "https://" + v.lstrip("/")
+
+
+def fetch_pages_directory(force=False):
+    now = time.time()
+    if not force and _PAGES_CACHE["rows"] and now - _PAGES_CACHE["at"] < 180:
+        return list(_PAGES_CACHE["rows"])
+    rows = []
+    try:
+        r = requests.get(PAGES_SHEET_CSV, timeout=12, headers={"User-Agent": "SlothWeb"})
+        r.raise_for_status()
+        text = r.content.decode("utf-8-sig", errors="replace")
+        for rec in csv.DictReader(io.StringIO(text)):
+            keyed = {}
+            for k, val in rec.items():
+                key = (k or "").strip().lower()
+                keyed[key] = (val or "").strip()
+            def col(*needles):
+                for key, val in keyed.items():
+                    if all(n in key for n in needles):
+                        return val
+                return ""
+            tld = col("tld").lower()
+            domain = col("domain").lower().rstrip(".")
+            if " " in domain or not domain or domain.startswith("ex:"):
+                continue
+            if tld and not tld.startswith("."):
+                tld = "." + tld
+            if not tld:
+                tld = ".sloth"
+            rows.append({
+                "tld": tld,
+                "domain": domain,
+                "description": col("description"),
+                "name": col("website name") or domain,
+                "target": _pages_abs(col("data url", "url")),
+                "image": _pages_abs(col("image")),
+            })
+    except Exception:
+        return list(_PAGES_CACHE["rows"])
+    _PAGES_CACHE["at"] = now
+    _PAGES_CACHE["rows"] = rows
+    return list(rows)
+
+
+def pages_https_fallback(qurl):
+    try:
+        if qurl is None or (qurl.scheme() or "").lower() not in ("http", "https"):
+            return None
+        host = (qurl.host() or "").lower().rstrip(".")
+        if host.count(".") < 1:
+            return None
+        tlds = {".sloth"}
+        try:
+            tlds.update(r["tld"] for r in fetch_pages_directory() if r.get("tld"))
+        except Exception:
+            pass
+        if not any(host.endswith(tld) for tld in tlds):
+            return None
+        probe = "https://" + host + (qurl.path() or "/")
+        try:
+            r = requests.head(probe, timeout=2, allow_redirects=True, headers={"User-Agent": "SlothWeb"})
+            if r.status_code < 400:
+                return None
+        except Exception:
+            pass
+        q = ("?" + qurl.query()) if qurl.query() else ""
+        return QUrl("pages://" + host + q)
+    except Exception:
+        return None
+
+
+def pages_lookup(host):
+    host = (host or "").strip().lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    rows = fetch_pages_directory()
+    for row in rows:
+        full = row["domain"] + row["tld"]
+        if host == full:
+            return row, rows
+    return None, rows
+
+
+class PagesSchemeHandler(QWebEngineUrlSchemeHandler):
+    def __init__(self, browser):
+        super().__init__(browser)
+        self.browser = browser
+        self._active_jobs = {}
+
+    def requestStarted(self, job):
+        url = job.requestUrl()
+        host = (url.host() or "").lower()
+        q = urllib.parse.parse_qs(url.query())
+        query = (q.get("q") or [""])[0]
+        row, rows = pages_lookup(host)
+        builtin_search = host in ("search.sloth", "search", "pages") or (row and row["domain"] == "search" and not row.get("target"))
+        if builtin_search or (not row and host.startswith("search")):
+            html = self._search_html(query, rows)
+        elif not row:
+            html = self._missing(host, rows)
+        else:
+            html = self._render_row(row)
+        data = b"\xef\xbb\xbf" + html.encode("utf-8")
+        buf = QBuffer(self)
+        buf.setData(data)
+        buf.open(QIODevice.OpenModeFlag.ReadOnly)
+        job_id = id(job)
+        self._active_jobs[job_id] = buf
+        try:
+            job.destroyed.connect(lambda: self._active_jobs.pop(job_id, None))
+        except Exception:
+            pass
+        job.reply(b"text/html;charset=utf-8", buf)
+
+    def _search_html(self, query, rows):
+        q = (query or "").strip().lower()
+        cards = ""
+        hits = []
+        for row in rows:
+            blob = " ".join([row["name"], row["domain"], row["tld"], row["description"]]).lower()
+            if q and q not in blob:
+                continue
+            hits.append(row)
+        for row in hits[:40]:
+            href = "pages://" + row["domain"] + row["tld"]
+            img = row["image"]
+            img_html = (
+                f"<img alt='' src='{html_lib.escape(img, quote=True)}' width='36' height='36' style='width:36px;height:36px;border-radius:8px;object-fit:cover'>"
+                if img else "<span style='width:36px;height:36px;border-radius:8px;background:#2a3140;display:inline-block'></span>"
+            )
+            cards += (
+                f"<a class='hit' href='{href}'>{img_html}<span><b>{html_lib.escape(row['name'])}</b>"
+                f"<span class='host'>{html_lib.escape(row['domain']+row['tld'])}</span>"
+                f"<span class='desc'>{html_lib.escape((row['description'] or '')[:200])}</span></span></a>"
+            )
+        if not cards:
+            cards = "<p>Nothing matched. Add a page with the form, then search again.</p>"
+        return f"""<html><head><meta charset="utf-8"><title>search.sloth</title>
+        <style>
+        body{{margin:0;background:#0e1116;color:#f4f1ea;font-family:system-ui,sans-serif}}
+        .wrap{{max-width:760px;margin:0 auto;padding:42px 18px 70px}}
+        h1{{font-size:36px;margin:0}}
+        form{{display:flex;gap:8px;margin:18px 0}}
+        input{{flex:1;padding:14px 16px;border-radius:12px;border:1px solid #333;background:#171b22;color:#fff;font-size:16px}}
+        button{{border:0;border-radius:12px;padding:0 16px;background:#7CFF6B;color:#10210e;font-weight:700}}
+        .links{{display:flex;gap:14px;margin:0 0 16px}}
+        .links a{{color:#9ad7ff}}
+        .hit{{display:flex;gap:12px;align-items:flex-start;padding:14px;margin-bottom:10px;border-radius:14px;border:1px solid #2a3140;background:#141820;text-decoration:none;color:inherit}}
+        .hit span{{display:flex;flex-direction:column}}
+        .host{{opacity:.55;font-size:13px}}
+        .desc{{opacity:.8;font-size:14px;margin-top:4px}}
+        </style></head><body><div class='wrap'>
+        <h1>search.sloth</h1>
+        <p style='opacity:.7'>{len(hits)} pages. Type https://name.sloth and Sloth Web uses the real site if it is up, otherwise Pages.</p>
+        <form action='pages://search.sloth'><input name='q' value='{html_lib.escape(query or "")}' placeholder='Search name, domain, or description'><button>Search</button></form>
+        <div class='links'><a href='sloth://pages'>What are Pages?</a><a href='https://docs.google.com/forms/d/144eYtkVXYrL6KUqEunU_joAtKKjvAPydPCY5tZrFTKQ/viewform'>Make a page</a></div>
+        {cards}
+        </div></body></html>"""
+
+    def _missing(self, host, rows):
+        return f"""<html><body style='background:#111;color:#eee;font-family:system-ui;padding:40px'>
+        <h1>{html_lib.escape(host or 'pages')} not found</h1>
+        <p>That name is not in the Sloth Pages sheet yet.</p>
+        <p><a href='pages://search.sloth' style='color:#4a9eff'>Open search.sloth</a></p>
+        </body></html>"""
+
+    def _render_row(self, row):
+        target = row.get("target") or ""
+        name = html_lib.escape(row.get("name") or row["domain"])
+        host = html_lib.escape(row["domain"] + row["tld"])
+        icon = html_lib.escape(row.get("image") or "", quote=True)
+        icon_tag = f"<img src='{icon}' width='18' height='18' style='border-radius:4px'>" if icon else ""
+        link_icon = f"<link rel='icon' href='{icon}'>" if icon else ""
+        bar = (
+            "<style>html,body{margin:0;height:100%;background:#111;color:#eee;font-family:system-ui}"
+            ".bar{height:36px;display:flex;align-items:center;gap:8px;padding:0 12px;background:#1b1f27;border-bottom:1px solid #2c3340}"
+            "iframe{position:absolute;top:36px;left:0;right:0;bottom:0;width:100%;height:calc(100% - 36px);border:0;background:#fff}"
+            "</style>"
+            f"{link_icon}<title>{name}</title>"
+            f"<div class='bar'>{icon_tag}<b>{name}</b><span style='opacity:.55'>{host}</span></div>"
+        )
+        low = target.lower()
+        if low.startswith("data:"):
+            try:
+                header, _, payload = target.partition(",")
+                if "base64" in header.lower():
+                    raw = base64.b64decode(payload)
+                else:
+                    raw = urllib.parse.unquote_to_bytes(payload)
+                text = raw.decode("utf-8", errors="replace")
+            except Exception as e:
+                return f"<html><body>Could not read page data: {html_lib.escape(str(e))}</body></html>"
+            srcdoc = html_lib.escape(text, quote=True)
+            return f"<html><head>{bar}</head><body><iframe srcdoc=\"{srcdoc}\"></iframe></body></html>"
+        if target.startswith(("http://", "https://", "pages://", "sloth://")):
+            safe = html_lib.escape(target, quote=True)
+            return f"<html><head>{bar}</head><body><iframe src='{safe}'></iframe></body></html>"
+        return self._missing(row["domain"] + row["tld"], [])
 
 
 # --- AdBlock & Request Blocking ---
@@ -3864,6 +4530,7 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
         self.html_only = False
         self.mask_ip = False
         self.mask_label = "slothwebiscool!"
+        self.decode_images = True
         self.lock = threading.Lock()
         self.host_blacklist = set()
         self.tracker_blacklist = set()
@@ -3978,9 +4645,35 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
         url_obj = info.requestUrl()
         u = url_obj.toString()
         host = (url_obj.host() or "").lower()
+        scheme = (url_obj.scheme() or "").lower()
+        if getattr(self, "decode_images", True) and scheme in ("http", "https", "file") and exotic_image_url(url_obj):
+            kind = "other"
+            try:
+                from PyQt6.QtWebEngineCore import QWebEngineUrlRequestInfo
+                rt = info.resourceType()
+                if rt == QWebEngineUrlRequestInfo.ResourceType.MainFrame:
+                    kind = "main"
+                elif rt == QWebEngineUrlRequestInfo.ResourceType.Image:
+                    kind = "image"
+                else:
+                    kind = "skip"
+            except Exception:
+                kind = "image"
+            path = (url_obj.path() or "").lower()
+            builtin = path.endswith((".qoi", ".hdr"))
+            if kind == "main" and (builtin or _image_extra_ready()):
+                quoted = urllib.parse.quote(u, safe="")
+                info.redirect(QUrl("sloth://viewimg?u=" + quoted))
+                return
+        if scheme in ("sloth", "pages", "file", "data", "about"):
+            return
+        if (info.firstPartyUrl().scheme() or "").lower() in ("pages", "sloth"):
+            return
+        if host.endswith("github.io") or host.endswith("githubusercontent.com"):
+            return
 
         try:
-            if any(domain in host for domain in ["google.", "gstatic.com", "googleapis.com", "chromewebstore", "youtube.com", "ytimg.com", "ggpht.com", "gmail.com", "clients2.google.com"]):
+            if any(domain in host for domain in ["google.", "gstatic.com", "googleapis.com", "chromewebstore", "youtube.com", "ytimg.com", "ggpht.com", "gmail.com", "clients2.google.com", "googlevideo.com", "googleusercontent.com", "yt3.ggpht.com", "youtubei.googleapis.com"]):
                 info.setHttpHeader(b"User-Agent", Platform.get_user_agent().encode())
                 info.setHttpHeader(b"Sec-CH-UA", b'"Google Chrome";v="139", "Chromium";v="139", "Not;A=Brand";v="8"')
                 info.setHttpHeader(b"Sec-CH-UA-Mobile", b"?0")
@@ -3989,7 +4682,7 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
                 info.setHttpHeader(b"User-Agent", (self.default_ua or Platform.get_user_agent()).encode())
             info.setHttpHeader(b"DNT", b"1")
             info.setHttpHeader(b"Sec-GPC", b"1")
-            if self.mask_ip and not any(x in host for x in ("google.", "youtube.com", "gstatic.com")):
+            if self.mask_ip and not any(x in host for x in ("google.", "youtube.com", "gstatic.com", "gmail.com", "googlevideo.com")):
                 label = (self.mask_label or "slothwebiscool!").encode("utf-8", "ignore")
                 info.setHttpHeader(b"X-Forwarded-For", label)
                 info.setHttpHeader(b"Client-IP", label)
@@ -4001,8 +4694,28 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
         first_party = (info.firstPartyUrl().host() or "").lower()
         same_site = bool(host) and (host == first_party or (first_party and host.endswith("." + first_party)))
 
-        if any(x in host for x in ("clients2.google.com", "chromewebstore.google.com", "chrome.google.com", "gvt1.com", "lh3.googleusercontent.com")):
+        auth_ok = (
+            "google." in host
+            or host.endswith("youtube.com")
+            or host.endswith("youtu.be")
+            or host.endswith("gstatic.com")
+            or host.endswith("googleapis.com")
+            or host.endswith("googlevideo.com")
+            or host.endswith("googleusercontent.com")
+            or host.endswith("ggpht.com")
+            or host.endswith("ytimg.com")
+            or "accounts.google" in host
+            or "oauth" in host
+        )
+        if auth_ok:
             return
+
+        try:
+            from PyQt6.QtWebEngineCore import QWebEngineUrlRequestInfo
+            if info.resourceType() == QWebEngineUrlRequestInfo.ResourceType.MainFrame:
+                return
+        except Exception:
+            pass
 
         if getattr(self, "html_only", False) and not (url_obj.scheme() or "").startswith("sloth"):
             try:
@@ -4103,6 +4816,144 @@ class CosmeticFilter(QWebEngineScript):
         """
         self.setSourceCode(js)
 
+class ExoticImageScript(QWebEngineScript):
+    """Decode JPEG XL in the page. Chromium skips type=image/jxl, so the red fallback would stay."""
+
+    def __init__(self):
+        super().__init__()
+        self.setName("ExoticImageScript")
+        self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setRunsOnSubFrames(True)
+        self.setSourceCode(r"""
+(function(){
+  if (window.__slothJxlBoot) return;
+  window.__slothJxlBoot = true;
+  var CHUNK = 262144;
+  var wasmP = null;
+  var queue = [];
+  var busy = false;
+  function abs(u){ try { return new URL(u, location.href).href; } catch (e) { return u; } }
+  function loadWasm(){
+    if (!wasmP) {
+      wasmP = fetch("https://jpegxl.info/resources/jxl_decoder_rs_simd.wasm").then(function(r){
+        if (!r.ok) throw new Error("wasm");
+        return r.arrayBuffer();
+      }).then(function(buf){ return WebAssembly.compile(buf); });
+    }
+    return wasmP;
+  }
+  function show(el, blobUrl){
+    if (!el) return;
+    if (el.tagName === "SOURCE") {
+      var pic = el.parentElement;
+      if (!pic) return;
+      var img = pic.querySelector("img");
+      el.remove();
+      if (img) { img.removeAttribute("srcset"); img.src = blobUrl; }
+      return;
+    }
+    el.removeAttribute("srcset");
+    el.src = blobUrl;
+  }
+  window.__slothImg = function(url, b64, mime){
+    try {
+      var bin = atob(b64);
+      var arr = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      var blobUrl = URL.createObjectURL(new Blob([arr], {type: mime || "image/jpeg"}));
+      var nodes = document.querySelectorAll("[data-sloth-jxl]");
+      for (var n = 0; n < nodes.length; n++) {
+        if (nodes[n].getAttribute("data-sloth-jxl") === url) show(nodes[n], blobUrl);
+      }
+    } catch (e) {}
+  };
+  function pump(){
+    if (busy || !queue.length) return;
+    busy = true;
+    var job = queue.shift();
+    decode(job).catch(function(){ console.log("SLOTH_IMG:" + job.url); }).then(function(){
+      busy = false;
+      pump();
+    });
+  }
+  function ask(url, el){
+    url = abs(url);
+    if (!url || !el || el.getAttribute("data-sloth-jxl")) return;
+    el.setAttribute("data-sloth-jxl", url);
+    queue.push({url: url, el: el});
+    pump();
+  }
+  function decode(job){
+    return fetch(job.url).then(function(res){
+      if (!res.ok) throw new Error("http");
+      return res.arrayBuffer();
+    }).then(function(buf){
+      return loadWasm().then(function(mod){
+        return WebAssembly.instantiate(mod, {}).then(function(inst){
+          return {X: inst.exports, bytes: new Uint8Array(buf)};
+        });
+      });
+    }).then(function(pack){
+      var X = pack.X;
+      var bytes = pack.bytes;
+      var ctx = X.jxl_new();
+      var mem = X.jxl_alloc(CHUNK);
+      var status = 1;
+      for (var off = 0; off < bytes.length; ) {
+        var len = Math.min(CHUNK, bytes.length - off);
+        new Uint8Array(X.memory.buffer, mem, len).set(bytes.subarray(off, off + len));
+        status = X.jxl_feed(ctx, mem, len);
+        off += len;
+        if (status === -1 || status === 0) break;
+      }
+      if (status === -1 || X.jxl_flush(ctx) !== 1) throw new Error("decode");
+      var w = X.jxl_width(ctx);
+      var h = X.jxl_height(ctx);
+      if (!w || !h) throw new Error("size");
+      var px = new Uint8ClampedArray(new Uint8Array(X.memory.buffer, X.jxl_pixels(ctx), w * h * 4)).slice();
+      try { X.jxl_free(ctx); X.jxl_dealloc(mem, CHUNK); } catch (e) {}
+      var canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      canvas.getContext("2d").putImageData(new ImageData(px, w, h), 0, 0);
+      return new Promise(function(ok, bad){
+        canvas.toBlob(function(blob){
+          if (!blob) { bad(new Error("blob")); return; }
+          show(job.el, URL.createObjectURL(blob));
+          ok();
+        }, "image/jpeg", 0.9);
+      });
+    });
+  }
+  function scan(){
+    if (!document.querySelectorAll) return;
+    var sources = document.querySelectorAll("source");
+    for (var i = 0; i < sources.length; i++) {
+      var type = (sources[i].getAttribute("type") || "").toLowerCase();
+      var first = ((sources[i].getAttribute("srcset") || "").split(",")[0] || "").trim().split(/\s+/)[0] || "";
+      if ((type === "image/jxl" || /\.jxl(\?|#|$)/i.test(first)) && first) ask(first, sources[i]);
+    }
+    var imgs = document.querySelectorAll("img");
+    for (var j = 0; j < imgs.length; j++) {
+      var src = imgs[j].getAttribute("src") || "";
+      if (/\.jxl(\?|#|$)/i.test(src)) ask(src, imgs[j]);
+    }
+  }
+  function arm(){
+    scan();
+    try {
+      new MutationObserver(function(){ scan(); }).observe(document.documentElement, {
+        childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset", "type"]
+      });
+    } catch (e) {}
+  }
+  if (document.documentElement) arm();
+  else document.addEventListener("DOMContentLoaded", arm);
+})();
+""")
+
+
 class ChromeStoreCloak(QWebEngineScript):
     """Injects JS to fully masquerade as Google Chrome on every page load."""
     def __init__(self):
@@ -4192,7 +5043,8 @@ class ChromeStoreCloak(QWebEngineScript):
     function slothInstall(extId) {{
         if (!extId) extId = extractExtId();
         if (!extId) return false;
-        location.href = 'sloth://install-cws?id=' + extId;
+        try {{ console.log('SLOTH_CRX:' + extId); }} catch (e) {{}}
+        try {{ location.href = 'sloth://install-cws?id=' + extId; }} catch (e2) {{}}
         return true;
     }}
 
@@ -5042,10 +5894,12 @@ class SettingsDialog(QDialog):
         l4.addWidget(self.sleep_chk)
         l4.addWidget(QLabel("Sleep after minutes idle"))
         self.sleep_min = QSlider(Qt.Orientation.Horizontal)
-        self.sleep_min.setRange(1, 30)
+        self.sleep_min.setRange(1, 120)
         self.sleep_min.setValue(int(parent.config_manager.get("sleep_after_min", 5)))
-        self.sleep_min.valueChanged.connect(lambda v: self._set("sleep_after_min", int(v)))
+        self.sleep_lbl = QLabel(f"{self.sleep_min.value()} min")
+        self.sleep_min.valueChanged.connect(lambda v: (self._set("sleep_after_min", int(v)), self.sleep_lbl.setText(f"{int(v)} min")))
         l4.addWidget(self.sleep_min)
+        l4.addWidget(self.sleep_lbl)
         self.group_chk = QCheckBox("Rule-based / AI tab grouping")
         self.group_chk.setChecked(bool(parent.config_manager.get("auto_group_tabs", True)))
         self.group_chk.toggled.connect(lambda v: self._set("auto_group_tabs", v))
@@ -5223,6 +6077,26 @@ class CustomWebEnginePage(QWebEnginePage):
                 self.browser_parent.fill_pass_for_host(host)
             except Exception:
                 pass
+        elif message.startswith("SLOTH_JXL_PING"):
+            if _image_extra_ready():
+                page = self
+                QTimer.singleShot(0, lambda p=page: p.runJavaScript("window.__slothJxlReady&&window.__slothJxlReady()"))
+        elif message.startswith("SLOTH_IMG:"):
+            url = message[9:].strip()
+            page = self
+            def work(u=url, page=page):
+                try:
+                    if not _image_extra_ready():
+                        _install_image_packages()
+                    blob, mime = transcode_image_url(u)
+                    b64 = base64.b64encode(blob).decode("ascii")
+                    if len(b64) > 18_000_000:
+                        return
+                    js = "window.__slothImg&&window.__slothImg(%s,%s,%s)" % (json.dumps(u), json.dumps(b64), json.dumps(mime))
+                    QTimer.singleShot(0, lambda j=js, pg=page: pg.runJavaScript(j))
+                except Exception as err:
+                    print("image decode failed", u[:120], err)
+            threading.Thread(target=work, daemon=True).start()
         elif message.startswith("SLOTH_CRX:"):
             ext_id = message.split(":", 1)[-1].strip()
             try:
@@ -5345,15 +6219,15 @@ class CRXInstaller:
 
 def download_cws_crx(ext_id, progress=None):
     """Fetch a CRX from Google. Tries several endpoints, XML codebase, then urllib."""
-    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.6167.160 Safari/537.36"
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.7390.55 Safari/537.36"
     headers = {"User-Agent": ua, "Accept": "*/*"}
-    urls = [
-        f"https://clients2.google.com/service/update2/crx?response=redirect&os=win&arch=x86-64&nacl_arch=x86-64&prod=chromecrx&prodchannel=unknown&prodversion=9999.0.9999.0&acceptformat=crx2,crx3&x=id%3D{ext_id}%26uc",
-        f"https://clients2.google.com/service/update2/crx?response=redirect&os=win&arch=x64&os_arch=x86_64&nacl_arch=x86-64&prod=chromecrx&prodchannel=unknown&prodversion=121.0.6167.160&lang=en-US&acceptformat=crx3&x=id%3D{ext_id}%26installsource%3Dondemand%26uc",
-        f"https://clients2.google.com/service/update2/crx?response=redirect&prodversion=114.0.5735.198&acceptformat=crx3&x=id%3D{ext_id}%26uc",
-        f"https://clients2.google.com/service/update2/crx?response=redirect&prodversion=49.0&x=id%3D{ext_id}%26installsource%3Dondemand%26uc",
-        f"https://clients2.google.com/service/update2/crx?os=win&arch=x64&os_arch=x86_64&nacl_arch=x86-64&prod=chromecrx&prodchannel=unknown&prodversion=120.0.6099.109&lang=en-US&acceptformat=crx3&x=id%3D{ext_id}%26v%3D0%26installsource%3Dondemand%26uc",
-    ]
+    urls = []
+    for ver in ("141.0.7390.55", "139.0.7258.66", "131.0.6778.204"):
+        urls.append(
+            "https://clients2.google.com/service/update2/crx?response=redirect"
+            f"&prod=chromecrx&prodchannel=&prodversion={ver}&lang=en-US&acceptformat=crx3,puff"
+            f"&x=id%3D{ext_id}%26installsource%3Dondemand%26uc"
+        )
 
     def is_crx(blob):
         return blob and len(blob) > 256 and (blob[:4] == b"Cr24" or blob[:2] == b"PK")
@@ -5375,7 +6249,7 @@ def download_cws_crx(ext_id, progress=None):
     for url in urls:
         try:
             note("Trying Chrome download…")
-            code, blob, final = get(url)
+            code, blob, final = get(url, timeout=90)
             if is_crx(blob):
                 note(f"Got CRX ({len(blob)} bytes)")
                 return blob
@@ -5509,6 +6383,35 @@ class DownloadManager(QDialog):
 
     def add_download(self, item):
         path = item.path()
+        mime = ""
+        try:
+            mime = (item.mimeType() or "").lower()
+        except Exception:
+            mime = ""
+        exotic_mime = mime in {
+            "image/jxl", "image/jpeg-xl", "image/heic", "image/heif", "image/heic-sequence",
+            "image/tiff", "image/jp2", "image/jpx", "image/qoi", "image/vnd.radiance",
+        }
+        try:
+            src_url = item.url()
+        except Exception:
+            src_url = None
+        if exotic_mime or (src_url is not None and exotic_image_url(src_url)):
+            folder = get_storage_path("imgcache")
+            os.makedirs(folder, exist_ok=True)
+            dest = os.path.join(folder, "got_" + str(int(time.time() * 1000)) + os.path.splitext(path)[1])
+            item.setPath(dest)
+            item.accept()
+            br = self.browser_ref
+            def on_img():
+                local = QUrl.fromLocalFile(dest).toString()
+                br.add_tab(QUrl("sloth://viewimg?u=" + urllib.parse.quote(local, safe="")))
+            try:
+                item.finished.connect(on_img)
+            except Exception:
+                on_img()
+            return
+
         # Auto-install Chrome extensions
         if path.lower().endswith('.crx'):
             # Save to a temp crx path then install
@@ -5560,26 +6463,51 @@ class DownloadManager(QDialog):
         self.raise_()
 
 class UrlBar(QLineEdit):
-    """Omnibox: the first click selects the whole URL, like Chrome."""
+    """First click or Ctrl+L selects the URL. Typing, including '.', must not reselect it."""
 
     def __init__(self, *a, **k):
         super().__init__(*a, **k)
         self._arm_select = False
+        self._typing = False
 
     def focusInEvent(self, e):
         super().focusInEvent(e)
-        if e.reason() != Qt.FocusReason.MouseFocusReason:
-            QTimer.singleShot(0, self.selectAll)
+        if self._typing:
+            return
+        if e.reason() in (
+            Qt.FocusReason.PopupFocusReason,
+            Qt.FocusReason.OtherFocusReason,
+            Qt.FocusReason.MouseFocusReason,
+        ):
+            return
+        QTimer.singleShot(0, self._select_unless_typing)
+
+    def _select_unless_typing(self):
+        if self._typing or not self.hasFocus():
+            return
+        self.selectAll()
+
+    def focusOutEvent(self, e):
+        if e.reason() != Qt.FocusReason.PopupFocusReason:
+            self._typing = False
+        super().focusOutEvent(e)
+
+    def keyPressEvent(self, e):
+        self._typing = True
+        self._arm_select = False
+        super().keyPressEvent(e)
 
     def mousePressEvent(self, e):
-        self._arm_select = not self.hasFocus()
+        self._arm_select = (not self.hasFocus()) and (not self._typing)
         super().mousePressEvent(e)
 
     def mouseReleaseEvent(self, e):
         super().mouseReleaseEvent(e)
-        if self._arm_select:
+        if self._arm_select and not self._typing:
             self._arm_select = False
             self.selectAll()
+        else:
+            self._arm_select = False
 
 
 class CustomWebEngineView(QWebEngineView):
@@ -5677,8 +6605,17 @@ class CustomWebEngineView(QWebEngineView):
         item(menu, "View page source", "Ctrl+U", self.view_source)
         item(menu, "Inspect", "Ctrl+Shift+I", self.inspect_element)
         more = menu.addMenu("More")
+        more.addAction("Clip to collection").triggered.connect(self.browser_parent.clip_to_collection)
+        more.addAction("Split view").triggered.connect(self.browser_parent.toggle_split)
+        more.addAction("Annotate this page").triggered.connect(self.browser_parent.toggle_ink)
+        more.addAction("Save annotated snapshot").triggered.connect(self.browser_parent.save_annotated)
+        more.addAction("Save to Google Drive").triggered.connect(self.browser_parent.save_to_drive)
+        more.addAction("Read aloud").triggered.connect(self.browser_parent.speak_page)
         more.addAction("Picture-in-Picture").triggered.connect(self.browser_parent.picture_in_picture)
         more.addAction("Play / pause media").triggered.connect(self.browser_parent.toggle_media)
+        more.addAction("Video transcript").triggered.connect(self.browser_parent.show_transcript)
+        more.addAction("Save to reading list").triggered.connect(self.browser_parent.add_to_reading_list)
+        more.addAction("Notes").triggered.connect(self.browser_parent.show_notes)
         if SlothAI.enabled(self.browser_parent.config_manager.config):
             more.addAction("Summarise page").triggered.connect(self.browser_parent.summarize_page)
         more.addAction("Copy clean URL").triggered.connect(
@@ -5688,6 +6625,71 @@ class CustomWebEngineView(QWebEngineView):
         more.addAction("Temporary bookmark (7 days)").triggered.connect(self.browser_parent.bookmark_temp)
         more.addAction("Customize this element").triggered.connect(self.customize_element)
         menu.exec(event.globalPos())
+
+class PdfInk(QWidget):
+    """Transparent pen / highlighter / signature layer over the page."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.strokes = []
+        self.notes = []
+        self.current = []
+        self.color = QColor(255, 214, 10, 120)
+        self.width = 16
+        self.mode = "highlight"
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+        self.setMouseTracking(True)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        for color, width, pts in self.strokes:
+            pen = QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            for a, b in zip(pts, pts[1:]):
+                p.drawLine(int(a[0]), int(a[1]), int(b[0]), int(b[1]))
+        if len(self.current) > 1:
+            pen = QPen(self.color, self.width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            for a, b in zip(self.current, self.current[1:]):
+                p.drawLine(int(a[0]), int(a[1]), int(b[0]), int(b[1]))
+        p.setPen(QColor("#f4f1ea"))
+        p.setFont(QFont("Segoe Script", 22))
+        for x, y, text in self.notes:
+            p.drawText(int(x), int(y), text)
+        p.end()
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        if self.mode == "text":
+            text, ok = QInputDialog.getText(self, "Note", "Text or signature")
+            if ok and text.strip():
+                self.notes.append((pos.x(), pos.y(), text.strip()))
+                self.update()
+            return
+        self.current = [(pos.x(), pos.y())]
+
+    def mouseMoveEvent(self, event):
+        if not (event.buttons() & Qt.MouseButton.LeftButton) or self.mode == "text":
+            return
+        pos = event.position() if hasattr(event, "position") else event.pos()
+        self.current.append((pos.x(), pos.y()))
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self.current:
+            self.strokes.append((QColor(self.color), self.width, list(self.current)))
+            self.current = []
+            self.update()
+
+
+try:
+    from PyQt6.QtTextToSpeech import QTextToSpeech
+except Exception:
+    QTextToSpeech = None
+
 
 # --- Main Browser ---
 
@@ -5770,13 +6772,25 @@ class Browser(QMainWindow):
             self.ad_interceptor = AdBlockInterceptor(self, self.ad_block_enabled)
             self.ad_interceptor.trackers_enabled = bool(self.config_manager.get("block_trackers", True))
             self.ad_interceptor.mask_ip = bool(self.config_manager.get("mask_ip", False))
+            self.ad_interceptor.decode_images = bool(self.config_manager.get("decode_exotic_images", True))
             self.ad_interceptor.mask_label = self.config_manager.get("ip_label", "slothwebiscool!")
             self.ad_interceptor.apply_ua(self.config_manager.get("custom_ua", "Chrome (Standard)"))
             self.ad_interceptor.html_only = bool(self.config_manager.get("html_only", False))
             QWebEngineProfile.defaultProfile().setUrlRequestInterceptor(self.ad_interceptor)
+            sloth_profile().setUrlRequestInterceptor(self.ad_interceptor)
             self.sloth_handler = SlothSchemeHandler(self)
+            self.pages_handler = PagesSchemeHandler(self)
             try:
                 QWebEngineProfile.defaultProfile().installUrlSchemeHandler(b"sloth", self.sloth_handler)
+            except Exception:
+                pass
+            try:
+                sloth_profile().installUrlSchemeHandler(b"sloth", self.sloth_handler)
+            except Exception:
+                pass
+            try:
+                QWebEngineProfile.defaultProfile().installUrlSchemeHandler(b"pages", self.pages_handler)
+                sloth_profile().installUrlSchemeHandler(b"pages", self.pages_handler)
             except Exception:
                 pass
             Browser._primary = self
@@ -5853,6 +6867,7 @@ class Browser(QMainWindow):
         QTimer.singleShot(16, self._boot_fade)
         
         QTimer.singleShot(2000, self.update_manager.check_for_updates)
+        QTimer.singleShot(1200, self.bootstrap_libraries)
 
     def handle_extensions(self):
         count = 0
@@ -5987,11 +7002,23 @@ class Browser(QMainWindow):
         self.find_bar = QToolBar("Find")
         self.find_bar.setMovable(False)
         self.find_input = QLineEdit()
-        self.find_input.setPlaceholderText("Find in page")
+        self.find_input.setPlaceholderText("Find in page — on YouTube this searches what was said")
         self.find_input.returnPressed.connect(self.find_next)
+        self.find_input.textChanged.connect(self._on_find_text)
         self.find_bar.addWidget(self.find_input)
-        self.find_bar.addAction(QAction("Next", self, triggered=self.find_next))
-        self.find_bar.addAction(QAction("Prev", self, triggered=self.find_prev))
+        self.find_bar.addAction(QAction("Next", self, toolTip="Next Result", triggered=self.find_next))
+        self.find_bar.addAction(QAction("Prev", self, toolTip="Previous Result", triggered=self.find_prev))
+        self.find_bar.addAction(QAction("Next outside", self, toolTip="Next Result Outside View", triggered=lambda: self.find_outside(False)))
+        self.find_bar.addAction(QAction("Prev outside", self, toolTip="Previous Result Outside View", triggered=lambda: self.find_outside(True)))
+        self.find_bar.addAction(QAction("Copy moment", self, triggered=self.copy_youtube_moment))
+        self.yt_count = QLabel("")
+        self.yt_count.setVisible(False)
+        self.find_bar.addWidget(self.yt_count)
+        self.yt_hits = QListWidget()
+        self.yt_hits.setFixedHeight(132)
+        self.yt_hits.setVisible(False)
+        self.yt_hits.itemClicked.connect(self._yt_seek_item)
+        self.find_bar.addWidget(self.yt_hits)
         self.find_bar.addAction(QAction("×", self, triggered=self.hide_find))
         self.addToolBar(Qt.ToolBarArea.BottomToolBarArea, self.find_bar)
         self.find_bar.setVisible(False)
@@ -6005,9 +7032,21 @@ class Browser(QMainWindow):
         self.tabs.tabBar().setDrawBase(False)
         self.setMouseTracking(True)
         self.tabs.setMouseTracking(True)
+        self.stack_bar = QTabBar()
+        self.stack_bar.setDocumentMode(True)
+        self.stack_bar.setExpanding(False)
+        self.stack_bar.setDrawBase(False)
+        self.stack_bar.setVisible(False)
+        self.stack_bar.currentChanged.connect(self._on_stack_bar)
+        self.tab_column = QWidget()
+        tab_col = QVBoxLayout(self.tab_column)
+        tab_col.setContentsMargins(0, 0, 0, 0)
+        tab_col.setSpacing(0)
+        tab_col.addWidget(self.stack_bar)
+        tab_col.addWidget(self.tabs)
         self.main_split = QSplitter(Qt.Orientation.Horizontal)
-        self.main_split.addWidget(self.tabs)
         self.split_pane = None
+        self.ink = None
         
         # Apply configured tabs position
         self.apply_tabs_pos()
@@ -6035,6 +7074,9 @@ class Browser(QMainWindow):
         self.tabs.setCornerWidget(self.add_tab_btn, Qt.Corner.TopRightCorner)
         self.installEventFilter(self)
         
+        self.main_split.addWidget(self.tab_column)
+        self.main_split.setCollapsible(0, False)
+        self.tab_column.setMinimumWidth(200)
         self.setCentralWidget(self.main_split)
         
         # --- Integrated DevTools Dock ---
@@ -6158,6 +7200,41 @@ class Browser(QMainWindow):
         self.sidebar.setWidget(self.sidebar_content)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.sidebar)
         self.sidebar.setVisible(False) # Hidden by default
+        
+        self.vtab_dock = QDockWidget("Zen tabs", self)
+        self.vtab_dock.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
+        vtab_wrap = QWidget()
+        vtab_lay = QVBoxLayout(vtab_wrap)
+        vtab_lay.setContentsMargins(6, 8, 6, 8)
+        vtab_lay.setSpacing(6)
+        self.vtab_ess_label = QLabel("Essentials")
+        self.vtab_ess_label.setStyleSheet("opacity:0.55; font-size:11px; letter-spacing:0.08em;")
+        self.vtab_ess = QListWidget()
+        self.vtab_ess.setMaximumHeight(120)
+        self.vtab_list = QListWidget()
+        for lst in (self.vtab_ess, self.vtab_list):
+            lst.setSpacing(2)
+            lst.setIconSize(QSize(16, 16))
+            lst.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.vtab_ess.itemClicked.connect(self._vtab_essential_clicked)
+        self.vtab_list.itemClicked.connect(self._vtab_clicked)
+        self.vtab_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.vtab_list.customContextMenuRequested.connect(self._vtab_menu)
+        compact_btn = QPushButton("Icons only")
+        compact_btn.clicked.connect(self.toggle_vertical_compact)
+        add_v = QPushButton("+ Tab")
+        add_v.clicked.connect(lambda: self.add_tab())
+        row = QHBoxLayout()
+        row.addWidget(compact_btn)
+        row.addWidget(add_v)
+        vtab_lay.addWidget(self.vtab_ess_label)
+        vtab_lay.addWidget(self.vtab_ess)
+        vtab_lay.addWidget(QLabel("Tabs"))
+        vtab_lay.addWidget(self.vtab_list, 1)
+        vtab_lay.addLayout(row)
+        self.vtab_dock.setWidget(vtab_wrap)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.vtab_dock)
+        self.apply_vertical_tabs()
         
         self.update_sidebar()
         
@@ -6307,6 +7384,9 @@ class Browser(QMainWindow):
             self._drag_ghost.hide()
 
     def eventFilter(self, obj, event):
+        ink = getattr(self, "ink", None)
+        if ink is not None and obj is getattr(ink, "parent", lambda: None)() and event.type() == QEvent.Type.Resize:
+            ink.setGeometry(obj.rect())
         bar = getattr(self, "tabs", None)
         bar = bar.tabBar() if bar is not None else None
         if obj is bar:
@@ -6363,14 +7443,55 @@ class Browser(QMainWindow):
                 "bookmarks": self.bookmarks,
                 "history": self.history_manager.history,
                 "passwords": self.password_manager.passwords,
-                "config": self.config_manager.config
+                "config": self.config_manager.config,
+                "scratchpad": self.config_manager.get("scratchpad", ""),
+                "reading_list": self.config_manager.get("reading_list") or [],
+                "spaces": self.config_manager.get("custom_spaces") or default_spaces(),
             }
             try:
-                with open(path, "w") as f:
-                    json.dump(data, f)
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2)
                 self.log(f"Data exported to {path}", notify=True)
             except Exception as e:
                 self.log(f"Export failed: {e}", notify=True)
+
+    def export_bookmarks_html(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export bookmarks for Chrome / Firefox / Edge",
+            "sloth_bookmarks.html", "HTML Bookmarks (*.html)"
+        )
+        if not path:
+            return
+        lines = [
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1>",
+            '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">',
+            "<TITLE>Bookmarks</TITLE>",
+            "<H1>Bookmarks</H1>",
+            "<DL><p>",
+            "<DT><H3>Sloth Web</H3>",
+            "<DL><p>",
+        ]
+        for b in self.bookmarks or []:
+            if isinstance(b, dict):
+                title = html_lib.escape(b.get("title") or b.get("url") or "")
+                url = html_lib.escape(b.get("url") or "", quote=True)
+            else:
+                title = html_lib.escape(str(b))
+                url = html_lib.escape(str(b), quote=True)
+            if url:
+                lines.append(f'<DT><A HREF="{url}">{title or url}</A>')
+        for it in self.config_manager.get("reading_list") or []:
+            if isinstance(it, dict) and it.get("url"):
+                lines.append(
+                    f'<DT><A HREF="{html_lib.escape(it["url"], quote=True)}">{html_lib.escape(it.get("title") or it["url"])}</A>'
+                )
+        lines += ["</DL><p>", "</DL><p>"]
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines))
+            self.log(f"Bookmarks HTML saved to {path}", notify=True)
+        except Exception as e:
+            self.log(f"Export failed: {e}", notify=True)
 
     def import_data(self):
         path, _ = QFileDialog.getOpenFileName(self, "Import Sloth Data", "", "Sloth Web Data (*.sw)")
@@ -6466,22 +7587,24 @@ class Browser(QMainWindow):
                         p.setUrlRequestInterceptor(AdBlockInterceptor(self, self.ad_block_enabled))
                     try:
                         p.installUrlSchemeHandler(b"sloth", SlothSchemeHandler(self))
+                        p.installUrlSchemeHandler(b"pages", PagesSchemeHandler(self))
                     except Exception:
                         pass
                     self.container_profiles[container] = p
                 except Exception as e:
                     self.log(f"Space '{container}' fell back to main profile: {e}")
-                    profile = QWebEngineProfile.defaultProfile()
+                    profile = sloth_profile()
                     container = None
             if container:
                 profile = self.container_profiles[container]
         else:
-            profile = QWebEngineProfile.defaultProfile()
+            profile = sloth_profile()
             
         # Ensure scripts are injected once per profile
         if not hasattr(profile, "_sloth_injected"):
             profile.scripts().insert(CompatibilityPolyfill())
             profile.scripts().insert(ChromeStoreCloak())
+            profile.scripts().insert(ExoticImageScript())
             profile.scripts().insert(CosmeticFilter())
             profile.scripts().insert(PageCustomizerScript())
             profile.scripts().insert(CustomScrollbarScript(self.accent_color))
@@ -6528,11 +7651,7 @@ class Browser(QMainWindow):
             palette = ["#4a9eff", "#2ec4b6", "#ffb703", "#e63946", "#9b5de5", "#00bbf9"]
             col = colors.get(container, palette[abs(hash(container)) % len(palette)])
             self.tabs.tabBar().setTabTextColor(idx, QColor(col))
-            if bool(self.config_manager.get("workspace_tint", True)):
-                try:
-                    self.setStyleSheet(self.styleSheet() + f"\nQMainWindow {{ border-top: 3px solid {col}; }}")
-                except Exception:
-                    pass
+        self.apply_workspace_tint()
         
         # Custom Close Button to ensure icons show correctly
         close_btn = QPushButton()
@@ -6581,6 +7700,7 @@ class Browser(QMainWindow):
         # Update our tab groups tree widget!
         if hasattr(self, "update_tab_groups_tree"):
             self.update_tab_groups_tree()
+        self.refresh_vertical_tabs()
             
         return browser
 
@@ -6621,6 +7741,10 @@ class Browser(QMainWindow):
                         }})();
                     """)
         else:
+            fb = pages_https_fallback(browser.url())
+            if fb is not None:
+                browser.setUrl(fb)
+                return
             if browser.url().scheme() != "sloth":
                 browser.setHtml(NEON_VOID_HTML, browser.url())
 
@@ -6710,6 +7834,7 @@ class Browser(QMainWindow):
         elif getattr(browser, "incognito", False):
             prefix = "Incognito "
         self.tabs.setTabText(idx, prefix + (t or "Tab")[:36])
+        self.refresh_vertical_tabs()
 
     def rename_tab(self, idx):
         if idx is None or idx < 0:
@@ -6751,6 +7876,8 @@ class Browser(QMainWindow):
         menu.addSeparator()
         hib = menu.addAction("Hibernate")
         stack = menu.addAction("Stack with next tab")
+        add_stack = menu.addAction("Add to named stack…")
+        unstack = menu.addAction("Remove from stack")
         if SlothAI.enabled(self.config_manager.config):
             menu.addAction("Summarise this tab").triggered.connect(self.summarize_page)
         menu.addSeparator()
@@ -6790,30 +7917,59 @@ class Browser(QMainWindow):
             self.hibernate_tab(idx)
         elif action == stack:
             self.stack_tab(idx)
+        elif action == add_stack:
+            self.name_stack(idx)
+        elif action == unstack:
+            w = self.tabs.widget(idx)
+            if w is not None:
+                w.tab_group = "Unassigned"
+                self.refresh_stack_bar()
 
     def current_browser(self):
         curr = self.tabs.currentWidget()
         return curr if isinstance(curr, QWebEngineView) else None
 
     def navigate(self):
-        url = self.url_bar.text().strip()
-        if not url: return
-        if url.startswith("sloth://"):
-            b = self.current_browser()
-            if b: b.setUrl(QUrl(url))
+        raw = self.url_bar.text().strip().strip('"').strip("'")
+        if not raw:
             return
-        if "." not in url and ":" not in url: 
+        q = self.resolve_location(raw)
+        q = pages_https_fallback(q) or q
+        b = self.current_browser()
+        if b:
+            b.setUrl(q)
+
+    def resolve_location(self, raw):
+        t = (raw or "").strip().strip('"').strip("'")
+        if not t:
+            return QUrl("sloth://home")
+        if t.startswith("sloth://sharespace="):
+            t = "sloth://sharespace?d=" + t.split("sloth://sharespace=", 1)[1]
+        low = t.lower()
+        if low.startswith(("sloth://", "pages://", "view-source:", "about:", "data:", "mailto:", "blob:")):
+            return QUrl(t)
+        if low.startswith("file:"):
+            u = QUrl(t)
+            if u.isLocalFile() or u.isValid():
+                return u
+        if re.match(r"^[A-Za-z]:[\\/]", t) or t.startswith("\\\\"):
+            return QUrl.fromLocalFile(os.path.normpath(t))
+        expanded = os.path.expanduser(t)
+        if os.path.exists(expanded):
+            return QUrl.fromLocalFile(os.path.abspath(expanded))
+        if low.startswith("http://") or low.startswith("https://"):
+            return QUrl(t)
+        if "." not in t and ":" not in t:
             engine = self.config_manager.get("search_engine", "mergarms")
-            url = search_url(
+            return QUrl(search_url(
                 engine,
-                url,
+                t,
                 self.config_manager.get("local_search_url", "http://127.0.0.1:8888/?q={q}"),
                 self.config_manager.config,
-            )
-        elif not url.startswith("http") and not url.startswith("view-source:") and not url.startswith("sloth:"): 
-            url = "https://" + url
-        b = self.current_browser()
-        if b: b.setUrl(QUrl(url))
+            ))
+        if "://" not in t:
+            return QUrl("https://" + t)
+        return QUrl(t)
 
     def update_suggestions(self, t):
         if len(t) > 2:
@@ -6834,6 +7990,9 @@ class Browser(QMainWindow):
             self.url_bar.setText(b.url().toString())
             self.ssl_action.setText("🔒" if b.url().scheme() == "https" else "🔓")
             self.update_nav_actions()
+            self.refresh_stack_bar()
+            self.apply_workspace_tint()
+            self.refresh_vertical_tabs()
             ms = Motion.duration(self.config_manager.config)
             if self.config_manager.get("tab_fade", True) and ms > 8:
                 Motion.fade_widget(self.tabs.tabBar(), 0.72, 1.0, max(80, ms // 2))
@@ -6858,6 +8017,8 @@ class Browser(QMainWindow):
             if self.config_manager.get("tab_fade", True) and ms > 20:
                 Motion.fade_widget(self.tabs.tabBar(), 0.5, 1.0, min(ms, 160))
             self.tabs.removeTab(i)
+            self.apply_workspace_tint()
+            self.refresh_vertical_tabs()
             return
         b = self.current_browser()
         if b:
@@ -7406,6 +8567,7 @@ oLink.Save
         app.setStyleSheet(qss)
         ThemeManager.apply_palette(app, self.dark_theme, accent_color=self.accent_color)
         self.setWindowOpacity(float(self.config_manager.get("window_opacity", 1.0)))
+        self._paint_workspace_tint()
         show_status = bool(self.config_manager.get("show_status", True)) and not bool(self.config_manager.get("zen_compact", False))
         if hasattr(self, "status"):
             self.status.setVisible(show_status)
@@ -7433,6 +8595,32 @@ oLink.Save
         if hasattr(self, "nav"):
             self._style_add_tab_btn()
         self.apply_chrome_extras()
+
+    def apply_workspace_tint(self):
+        col = None
+        b = self.current_browser() if hasattr(self, "tabs") else None
+        container = getattr(b, "container", None) if b is not None else None
+        if container and bool(self.config_manager.get("workspace_tint", True)):
+            colors = {"personal": "#4a9eff", "work": "#2ec4b6", "finance": "#ffb703", "social": "#e63946"}
+            palette = ["#4a9eff", "#2ec4b6", "#ffb703", "#e63946", "#9b5de5", "#00bbf9"]
+            col = colors.get(container, palette[abs(hash(str(container))) % len(palette)])
+        self._space_tint = col
+        self._paint_workspace_tint()
+
+    def _paint_workspace_tint(self):
+        app = QApplication.instance()
+        if not app:
+            return
+        qss = app.styleSheet() or ""
+        start = qss.find("/* sloth-space-tint */")
+        if start != -1:
+            qss = qss[:start].rstrip()
+        col = getattr(self, "_space_tint", None)
+        if col:
+            qss += f"\n/* sloth-space-tint */\nQMainWindow {{ border-top: 3px solid {col}; }}\n"
+        else:
+            qss += "\n/* sloth-space-tint */\nQMainWindow { border-top: 3px solid transparent; }\n"
+        app.setStyleSheet(qss)
 
     def apply_chrome_extras(self):
         try:
@@ -7609,14 +8797,138 @@ oLink.Save
             return
         a = self.tabs.widget(idx)
         b = self.tabs.widget(idx + 1)
-        name = (a.title() if a else "Stack")[:18]
+        name = getattr(a, "tab_group", None) if a else None
+        if not name or name == "Unassigned":
+            name = ((a.title() if a else "Stack") or "Stack")[:18]
         if a:
             a.tab_group = name
         if b:
             b.tab_group = name
         self.log(f"Stacked as {name}", notify=True)
+        self.refresh_stack_bar()
         if hasattr(self, "update_tab_groups_tree"):
             self.update_tab_groups_tree()
+
+    def name_stack(self, idx):
+        w = self.tabs.widget(idx)
+        if w is None:
+            return
+        cur = getattr(w, "tab_group", "") or ""
+        if cur == "Unassigned":
+            cur = ""
+        text, ok = QInputDialog.getText(self, "Tab stack", "Stack name", QLineEdit.EchoMode.Normal, cur)
+        if not ok or not text.strip():
+            return
+        w.tab_group = text.strip()[:24]
+        self.refresh_stack_bar()
+        self.log(f"In stack {w.tab_group}", notify=True)
+
+    def refresh_stack_bar(self):
+        if not hasattr(self, "stack_bar"):
+            return
+        self.stack_bar.blockSignals(True)
+        while self.stack_bar.count():
+            self.stack_bar.removeTab(0)
+        w = self.tabs.currentWidget()
+        group = getattr(w, "tab_group", None) if w else None
+        members = []
+        if group and group != "Unassigned":
+            for i in range(self.tabs.count()):
+                tw = self.tabs.widget(i)
+                if tw is not None and getattr(tw, "tab_group", None) == group:
+                    members.append(i)
+        if len(members) < 2:
+            self.stack_bar.setVisible(False)
+            self.stack_bar.blockSignals(False)
+            return
+        sel = 0
+        cur = self.tabs.currentIndex()
+        for n, i in enumerate(members):
+            self.stack_bar.addTab(self.tabs.tabText(i)[:32] or f"Tab {i+1}")
+            self.stack_bar.setTabData(n, i)
+            if i == cur:
+                sel = n
+        self.stack_bar.setCurrentIndex(sel)
+        self.stack_bar.setVisible(True)
+        self.stack_bar.blockSignals(False)
+
+    def _on_stack_bar(self, n):
+        if n < 0:
+            return
+        i = self.stack_bar.tabData(n)
+        if i is None:
+            return
+        try:
+            self.tabs.setCurrentIndex(int(i))
+        except Exception:
+            pass
+
+    def make_space_share_link(self, sid):
+        sid = space_id(sid)
+        spaces = self.config_manager.get("custom_spaces") or default_spaces()
+        name = sid
+        for sp in spaces:
+            if space_id(sp.get("id") or sp.get("name")) == sid:
+                name = sp.get("name") or sid
+                break
+        urls = []
+        for i in range(self.tabs.count()):
+            tw = self.tabs.widget(i)
+            if tw is None:
+                continue
+            if space_id(getattr(tw, "container", "") or "") != sid:
+                continue
+            try:
+                u = tw.url().toString()
+            except Exception:
+                u = ""
+            if u and not u.startswith("sloth://sharespace"):
+                urls.append(u)
+        if not urls:
+            urls = list(self.config_manager.get("space_tabs", {}).get(sid) or [])
+        payload = {"id": sid, "n": name, "tabs": urls[:30]}
+        blob = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii").rstrip("=")
+        return "sloth://sharespace?d=" + blob
+
+    def import_shared_space(self, url):
+        raw = ""
+        text = str(url or "")
+        parsed = QUrl(text) if text.startswith("sloth://") else QUrl("sloth://sharespace")
+        raw = urllib.parse.parse_qs(parsed.query()).get("d", [""])[0]
+        if not raw and "sloth://sharespace=" in text:
+            raw = text.split("sloth://sharespace=", 1)[1]
+        elif not raw and "sharespace=" in text and "d=" not in text:
+            raw = text.split("sharespace=", 1)[1]
+        raw = raw.split("&")[0].split("#")[0]
+        raw = urllib.parse.unquote(raw)
+        if not raw:
+            self.log("Empty share link", notify=True)
+            return
+        pad = "=" * ((4 - len(raw) % 4) % 4)
+        try:
+            data = json.loads(base64.urlsafe_b64decode(raw + pad).decode("utf-8"))
+        except Exception as e:
+            self.log(f"Bad share link: {e}", notify=True)
+            return
+        sid = space_id(data.get("id") or data.get("n") or "shared")
+        name = data.get("n") or sid
+        spaces = self.config_manager.get("custom_spaces") or default_spaces()
+        if not any(space_id(s.get("id") or s.get("name")) == sid for s in spaces):
+            spaces.append({"id": sid, "name": name, "icon": "🔗"})
+            self.config_manager.set("custom_spaces", spaces)
+        tabs = data.get("tabs") or []
+        remembered = dict(self.config_manager.get("space_tabs") or {})
+        remembered[sid] = tabs
+        self.config_manager.set("space_tabs", remembered)
+        if not tabs:
+            self.add_tab(QUrl("sloth://home"), container=sid)
+        else:
+            for u in tabs[:20]:
+                try:
+                    self.add_tab(QUrl(u), container=sid)
+                except Exception:
+                    pass
+        self.log(f"Opened space {name}", notify=True)
 
     def picture_in_picture(self):
         b = self.current_browser()
@@ -8138,6 +9450,81 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
         except Exception:
             pass
         self.log("Tab pinned" if pinned else "Tab unpinned", notify=True)
+        self.refresh_vertical_tabs()
+
+    def apply_vertical_tabs(self):
+        if not hasattr(self, "vtab_dock"):
+            return
+        on = bool(self.config_manager.get("zen_vertical_tabs", True))
+        self.vtab_dock.setVisible(on)
+        compact = bool(self.config_manager.get("zen_vertical_compact", False))
+        width = 56 if compact else 220
+        self.vtab_dock.setMinimumWidth(width)
+        self.vtab_dock.setMaximumWidth(280 if not compact else 72)
+        self.refresh_vertical_tabs()
+
+    def toggle_vertical_tabs(self):
+        v = not bool(self.config_manager.get("zen_vertical_tabs", True))
+        self.config_manager.set("zen_vertical_tabs", v)
+        self.apply_vertical_tabs()
+        self.log("Zen vertical tabs on" if v else "Zen vertical tabs off", notify=True)
+
+    def toggle_vertical_compact(self):
+        v = not bool(self.config_manager.get("zen_vertical_compact", False))
+        self.config_manager.set("zen_vertical_compact", v)
+        self.apply_vertical_tabs()
+
+    def refresh_vertical_tabs(self):
+        if not hasattr(self, "vtab_list"):
+            return
+        compact = bool(self.config_manager.get("zen_vertical_compact", False))
+        self.vtab_list.blockSignals(True)
+        self.vtab_ess.blockSignals(True)
+        self.vtab_list.clear()
+        self.vtab_ess.clear()
+        for e in self.config_manager.get("essentials") or []:
+            if not isinstance(e, dict):
+                continue
+            label = " " if compact else (e.get("title") or e.get("url") or "Essential")
+            it = QListWidgetItem(label[:40])
+            it.setToolTip(e.get("url") or "")
+            self.vtab_ess.addItem(it)
+        self.vtab_ess_label.setVisible(self.vtab_ess.count() > 0 and not compact)
+        self.vtab_ess.setVisible(self.vtab_ess.count() > 0)
+        cur = self.tabs.currentIndex()
+        for i in range(self.tabs.count()):
+            w = self.tabs.widget(i)
+            title = self.tabs.tabText(i) or "Tab"
+            mark = "📌 " if w is not None and getattr(w, "pinned", False) else ""
+            it = QListWidgetItem((" " if compact else mark + title[:42]))
+            it.setData(Qt.ItemDataRole.UserRole, i)
+            try:
+                it.setIcon(self.tabs.tabIcon(i))
+            except Exception:
+                pass
+            if i == cur:
+                it.setSelected(True)
+            self.vtab_list.addItem(it)
+        if 0 <= cur < self.vtab_list.count():
+            self.vtab_list.setCurrentRow(cur)
+        self.vtab_list.blockSignals(False)
+        self.vtab_ess.blockSignals(False)
+
+    def _vtab_clicked(self, item):
+        i = item.data(Qt.ItemDataRole.UserRole)
+        if i is not None:
+            self.tabs.setCurrentIndex(int(i))
+
+    def _vtab_essential_clicked(self, item):
+        u = item.toolTip()
+        if u:
+            self.add_tab(QUrl(u))
+
+    def _vtab_menu(self, pos):
+        item = self.vtab_list.itemAt(pos)
+        if item is None:
+            return
+        self.show_tab_context_menu(self.tabs.tabBar().tabRect(int(item.data(Qt.ItemDataRole.UserRole) or 0)).center())
 
     def toggle_mute_current(self):
         b = self.current_browser()
@@ -8173,6 +9560,7 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
 
     def bind_motion_shortcuts(self):
         QShortcut(QKeySequence("Ctrl+Shift+Z"), self, activated=self.toggle_zen_compact)
+        QShortcut(QKeySequence("Ctrl+Alt+V"), self, activated=self.toggle_vertical_tabs)
         QShortcut(QKeySequence("Ctrl+Shift+V"), self, activated=self.toggle_layout)
         QShortcut(QKeySequence("Ctrl+Shift+C"), self, activated=lambda: self._cycle_density())
         QShortcut(QKeySequence("Ctrl+T"), self, activated=self.add_tab)
@@ -8192,6 +9580,14 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
         QShortcut(QKeySequence("Ctrl+Shift+L"), self, activated=self.translate_page)
         QShortcut(QKeySequence("Alt+Shift+T"), self, activated=self.translate_selection)
         QShortcut(QKeySequence("Ctrl+Shift+O"), self, activated=lambda: self.add_tab(QUrl("sloth://mail")))
+        QShortcut(QKeySequence("Ctrl+Shift+Y"), self, activated=self.show_transcript)
+        QShortcut(QKeySequence("Ctrl+Shift+G"), self, activated=self.show_reading_list)
+        QShortcut(QKeySequence("Ctrl+Shift+N"), self, activated=self.show_notes)
+        QShortcut(QKeySequence("Ctrl+Alt+A"), self, activated=self.speak_page)
+        QShortcut(QKeySequence("Ctrl+Alt+C"), self, activated=self.show_collections)
+        QShortcut(QKeySequence("Ctrl+Alt+F"), self, activated=self.show_feeds)
+        QShortcut(QKeySequence("Ctrl+Alt+L"), self, activated=self.save_layout)
+        QShortcut(QKeySequence("Ctrl+Alt+N"), self, activated=self.toggle_ink)
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self.show_find)
         QShortcut(QKeySequence("Escape"), self, activated=self.hide_find)
         QShortcut(QKeySequence("Ctrl+="), self, activated=self.zoom_in)
@@ -8253,16 +9649,46 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
         self.config_manager.set("bm_bar_user_picked", True)
         self.refresh_bookmarks_bar()
 
+    def announce_jxl(self):
+        if not _image_extra_ready():
+            return
+        js = "window.__slothJxlReady&&window.__slothJxlReady()"
+        for i in range(self.tabs.count()):
+            w = self.tabs.widget(i)
+            try:
+                w.page().runJavaScript(js)
+            except Exception:
+                pass
+
+    def bootstrap_libraries(self):
+        if getattr(self, "_secondary", False):
+            return
+        missing = missing_runtime_packages()
+        if not missing:
+            QTimer.singleShot(400, self.announce_jxl)
+            return
+        self.log("Installing " + ", ".join(missing) + "…")
+        self._pip_job = RuntimeDeps(missing)
+        def done(msg):
+            if msg:
+                self.log(msg, notify=True)
+            self.announce_jxl()
+        self._pip_job.finished_msg.connect(done)
+        self._pip_job.start()
+
     def show_find(self):
         if not hasattr(self, "find_bar"):
             return
         self.find_bar.setVisible(True)
         self.find_input.setFocus()
         self.find_input.selectAll()
+        self._load_youtube_cues()
 
     def hide_find(self):
         if hasattr(self, "find_bar"):
             self.find_bar.setVisible(False)
+        if hasattr(self, "yt_hits"):
+            self.yt_hits.setVisible(False)
         b = self.current_browser()
         if b:
             try:
@@ -8270,18 +9696,282 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
             except Exception:
                 pass
 
-    def find_next(self):
+    def _on_find_text(self, text):
+        self._yt_pos = -1
+        self._page_find(False)
+        self._filter_youtube_hits(text)
+
+    def _page_find(self, backward=False):
         b = self.current_browser()
-        if b and hasattr(self, "find_input"):
-            b.page().findText(self.find_input.text())
+        if not b or not hasattr(self, "find_input"):
+            return
+        text = self.find_input.text()
+        try:
+            if backward:
+                b.page().findText(text, QWebEnginePage.FindFlag.FindBackward)
+            else:
+                b.page().findText(text)
+        except Exception:
+            b.page().findText(text)
+
+    def find_next(self):
+        if self._yt_step(1):
+            return
+        self._page_find(False)
 
     def find_prev(self):
+        if self._yt_step(-1):
+            return
+        self._page_find(True)
+
+    def _youtube_id(self):
         b = self.current_browser()
-        if b and hasattr(self, "find_input"):
+        if not b:
+            return ""
+        m = re.search(r"(?:v=|youtu\.be/|/shorts/)([A-Za-z0-9_-]{11})", b.url().toString() or "")
+        return m.group(1) if m else ""
+
+    def _load_youtube_cues(self):
+        vid = self._youtube_id()
+        self._yt_cues = []
+        self._yt_pos = -1
+        if hasattr(self, "yt_hits"):
+            self.yt_hits.clear()
+            self.yt_hits.setVisible(False)
+        if not vid:
+            return
+        b = self.current_browser()
+        js = r"""
+        (function(){
+          function collect(xml){
+            const cues = [];
+            try {
+              const doc = new DOMParser().parseFromString(xml, "text/xml");
+              doc.querySelectorAll("text").forEach(function(n){
+                const text = (n.textContent || "").replace(/\s+/g, " ").trim();
+                if (text) cues.push({t: parseFloat(n.getAttribute("start") || "0"), text: text});
+              });
+            } catch (e) {}
+            if (!cues.length) {
+              try {
+                const j = JSON.parse(xml);
+                (j.events || []).forEach(function(ev){
+                  const text = (ev.segs || []).map(function(s){ return s.utf8 || ""; }).join("").replace(/\s+/g, " ").trim();
+                  if (text) cues.push({t: (ev.tStartMs || 0) / 1000, text: text});
+                });
+              } catch (e) {}
+            }
+            return cues;
+          }
+          const btn = document.querySelector('button[aria-label="Show transcript"]')
+            || document.querySelector('button[aria-label*="transcript" i]');
+          if (btn) { try { btn.click(); } catch (e) {} }
+          const pr = window.ytInitialPlayerResponse || {};
+          const tracks = (((pr.captions || {}).playerCaptionsTracklistRenderer || {}).captionTracks) || [];
+          if (!tracks.length) return JSON.stringify([]);
+          const prefer = tracks.find(function(t){ return String(t.languageCode || "").toLowerCase().indexOf("en") === 0; }) || tracks[0];
+          const url = prefer.baseUrl + (String(prefer.baseUrl).indexOf("fmt=") >= 0 ? "" : "&fmt=json3");
+          return fetch(url).then(function(r){ return r.text(); }).then(function(xml){
+            return JSON.stringify(collect(xml).slice(0, 6000));
+          });
+        })()
+        """
+        def got(raw):
+            cues = []
+            if isinstance(raw, str) and raw.startswith("["):
+                try:
+                    cues = json.loads(raw)
+                except Exception:
+                    cues = []
+            if not cues:
+                cues = self._youtube_cues_http(vid)
+            clean = []
+            for c in cues or []:
+                if not isinstance(c, dict):
+                    continue
+                text = str(c.get("text") or c.get("d") or "").strip()
+                if not text:
+                    continue
+                try:
+                    t = float(c.get("t") or 0)
+                except Exception:
+                    t = 0
+                clean.append({"t": t, "text": text})
+            self._yt_cues = clean
+            self._filter_youtube_hits(self.find_input.text() if hasattr(self, "find_input") else "")
+            if clean:
+                self.log("YouTube captions loaded — Ctrl+F searches what was said", notify=True)
+        try:
+            b.page().runJavaScript(js, got)
+        except Exception:
+            self._yt_cues = self._youtube_cues_http(vid)
+            self._filter_youtube_hits(self.find_input.text())
+
+    def _youtube_cues_http(self, vid):
+        try:
+            html = requests.get(
+                "https://www.youtube.com/watch?v=" + vid,
+                timeout=12,
+                headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"},
+            ).text
+        except Exception:
+            return []
+        tracks = re.findall(r'"baseUrl":"(https:[^"]+timedtext[^"]+)"', html)
+        tracks = [t.replace("\\u0026", "&").replace("\\/", "/") for t in tracks]
+        cues = []
+        for raw in tracks[:3]:
+            url = raw if "fmt=" in raw else raw + "&fmt=json3"
             try:
-                b.page().findText(self.find_input.text(), QWebEnginePage.FindFlag.FindBackward)
+                body = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0"}).text
             except Exception:
-                b.page().findText(self.find_input.text())
+                continue
+            if body.lstrip().startswith("{"):
+                try:
+                    data = json.loads(body)
+                except Exception:
+                    data = {}
+                for ev in data.get("events") or []:
+                    text = "".join((s.get("utf8") or "") for s in (ev.get("segs") or []))
+                    text = re.sub(r"\s+", " ", text).strip()
+                    if text:
+                        cues.append({"t": float(ev.get("tStartMs") or 0) / 1000.0, "text": text})
+            else:
+                for start, bit in re.findall(r'<text[^>]*start="([\d.]+)"[^>]*>(.*?)</text>', body, flags=re.S):
+                    bit = html_lib.unescape(re.sub(r"<[^>]+>", "", bit))
+                    bit = re.sub(r"\s+", " ", bit).strip()
+                    if bit:
+                        cues.append({"t": float(start), "text": bit})
+            if cues:
+                break
+        return cues
+
+    def _filter_youtube_hits(self, text):
+        if not hasattr(self, "yt_hits"):
+            return
+        q = (text or "").strip().lower()
+        self.yt_hits.clear()
+        cues = getattr(self, "_yt_cues", None) or []
+        if not q or not cues or not self._youtube_id():
+            self.yt_hits.setVisible(False)
+            self._yt_filtered = []
+            if hasattr(self, "yt_count"):
+                self.yt_count.setVisible(False)
+                self.yt_count.setText("")
+            self._paint_youtube_bar([])
+            return
+        exact = len(q) >= 2 and q.startswith('"') and q.endswith('"')
+        needle = q[1:-1] if exact else q
+        hits = []
+        for i, cue in enumerate(cues):
+            prev = cues[i - 1]["text"] if i else ""
+            nxt = cues[i + 1]["text"] if i + 1 < len(cues) else ""
+            blob = (prev + " " + cue["text"] + " " + nxt).lower()
+            if needle and needle in blob:
+                hits.append(cue)
+        self._yt_filtered = hits
+        for cue in hits[:80]:
+            sec = int(cue["t"])
+            label = f"{sec // 60}:{sec % 60:02d}  {cue['text'][:90]}"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, float(cue["t"]))
+            self.yt_hits.addItem(item)
+        self.yt_hits.setVisible(False)
+        if hasattr(self, "yt_count"):
+            self.yt_count.setVisible(bool(hits))
+            self.yt_count.setText(f"{len(hits)} on the bar" if hits else "")
+        self._paint_youtube_bar(hits)
+
+    def _paint_youtube_bar(self, hits):
+        b = self.current_browser()
+        if not b:
+            return
+        payload = [{"t": float(h["t"]), "text": str(h["text"])[:180]} for h in (hits or [])[:200]]
+        js = """
+        (function(hits){
+          const bar = document.querySelector('.ytp-progress-bar') || document.querySelector('.ytp-progress-bar-container');
+          const video = document.querySelector('video');
+          const old = document.getElementById('sloth-yt-find');
+          if (old) old.remove();
+          const tip = document.getElementById('sloth-yt-tip');
+          if (tip) tip.remove();
+          if (!bar || !video || !hits.length || !isFinite(video.duration) || video.duration <= 0) return "0";
+          const host = bar.parentElement || bar;
+          if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+          const layer = document.createElement('div');
+          layer.id = 'sloth-yt-find';
+          layer.style.cssText = 'position:absolute;left:0;right:0;top:0;height:100%;z-index:40;pointer-events:none;';
+          const tipEl = document.createElement('div');
+          tipEl.id = 'sloth-yt-tip';
+          tipEl.style.cssText = 'position:absolute;bottom:18px;transform:translateX(-50%);background:#111;color:#fff;padding:4px 8px;border-radius:6px;font:12px/1.3 system-ui;white-space:nowrap;max-width:280px;overflow:hidden;text-overflow:ellipsis;display:none;z-index:50;pointer-events:none;';
+          host.appendChild(layer);
+          host.appendChild(tipEl);
+          const dur = video.duration;
+          hits.forEach(function(h){
+            const mark = document.createElement('div');
+            const left = Math.max(0, Math.min(100, (h.t / dur) * 100));
+            mark.style.cssText = 'position:absolute;top:-3px;height:calc(100% + 6px);width:7px;margin-left:-3px;background:#2ee6c7;border-radius:2px;pointer-events:auto;cursor:pointer;';
+            mark.style.left = left + '%';
+            mark.onmouseenter = function(){
+              tipEl.style.display = 'block';
+              tipEl.style.left = left + '%';
+              const m = Math.floor(h.t / 60), s = Math.floor(h.t % 60);
+              tipEl.textContent = m + ':' + String(s).padStart(2, '0') + '  ' + h.text;
+            };
+            mark.onmouseleave = function(){ tipEl.style.display = 'none'; };
+            mark.onclick = function(e){
+              e.preventDefault(); e.stopPropagation();
+              video.currentTime = h.t; video.play();
+            };
+            layer.appendChild(mark);
+          });
+          return String(hits.length);
+        })(%s)
+        """ % json.dumps(payload)
+        try:
+            b.page().runJavaScript(js)
+        except Exception:
+            pass
+
+    def _yt_step(self, delta):
+        hits = getattr(self, "_yt_filtered", None) or []
+        if not hits or not self._youtube_id():
+            return False
+        pos = int(getattr(self, "_yt_pos", -1))
+        pos = (pos + delta) % len(hits)
+        self._yt_pos = pos
+        if hasattr(self, "yt_hits") and pos < self.yt_hits.count():
+            self.yt_hits.setCurrentRow(pos)
+        self._yt_seek(hits[pos]["t"])
+        return True
+
+    def _yt_seek_item(self, item):
+        try:
+            sec = float(item.data(Qt.ItemDataRole.UserRole) or 0)
+        except Exception:
+            return
+        self._yt_seek(sec)
+
+    def _yt_seek(self, seconds):
+        b = self.current_browser()
+        if not b:
+            return
+        sec = max(0, float(seconds))
+        js = "var v=document.querySelector('video'); if(v){v.currentTime=%s; v.play();}" % json.dumps(sec)
+        b.page().runJavaScript(js)
+        m, s = divmod(int(sec), 60)
+        self.log(f"Jumped to {m}:{s:02d}", notify=True)
+
+    def copy_youtube_moment(self):
+        vid = self._youtube_id()
+        hits = getattr(self, "_yt_filtered", None) or []
+        pos = int(getattr(self, "_yt_pos", 0) or 0)
+        if not vid or not hits:
+            self.log("Search a YouTube video first")
+            return
+        sec = int(hits[min(pos, len(hits) - 1)]["t"])
+        link = f"https://www.youtube.com/watch?v={vid}&t={sec}s"
+        QApplication.clipboard().setText(link)
+        self.log("Copied " + link, notify=True)
 
     def zoom_in(self):
         b = self.current_browser()
@@ -8330,6 +10020,14 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
         items.append(("cmd", "Settings", None))
         items.append(("cmd", "Add app", None))
         items.append(("cmd", "Private tab", None))
+        items.append(("cmd", "Video transcript", None))
+        items.append(("cmd", "Reading list", None))
+        items.append(("cmd", "Collections", None))
+        items.append(("cmd", "Feeds", None))
+        items.append(("cmd", "Read aloud", None))
+        items.append(("cmd", "Annotate page", None))
+        items.append(("cmd", "Save layout", None))
+        items.append(("cmd", "Restore layout", None))
         for i in range(self.tabs.count()):
             items.append(("tab", self.tabs.tabText(i), i))
         for b in self.bookmarks:
@@ -8366,11 +10064,366 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
                 self.prompt_add_app()
             elif label == "Private tab":
                 self.add_tab(incognito=True)
+            elif label == "Video transcript":
+                self.show_transcript()
+            elif label == "Reading list":
+                self.show_reading_list()
+            elif label == "Notes":
+                self.show_notes()
+            elif label == "Collections":
+                self.show_collections()
+            elif label == "Feeds":
+                self.show_feeds()
+            elif label == "Read aloud":
+                self.speak_page()
+            elif label == "Annotate page":
+                self.toggle_ink()
+            elif label == "Save layout":
+                self.save_layout()
+            elif label == "Restore layout":
+                self.restore_layout()
         q.textChanged.connect(refill)
         lst.itemActivated.connect(lambda _: run())
         q.returnPressed.connect(run)
         refill()
         d.exec()
+
+    def find_outside(self, backward=False):
+        b = self.current_browser()
+        if not b or not hasattr(self, "find_input"):
+            return
+        q = self.find_input.text()
+        if not q:
+            return
+        js = """
+        (function(q, back){
+          if (!q) return "empty";
+          const low = q.toLowerCase();
+          const hits = [];
+          const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            const raw = node.textContent || "";
+            const text = raw.toLowerCase();
+            let from = 0;
+            while (from < text.length) {
+              const at = text.indexOf(low, from);
+              if (at < 0) break;
+              const range = document.createRange();
+              try {
+                range.setStart(node, at);
+                range.setEnd(node, at + q.length);
+                const box = range.getBoundingClientRect();
+                if (box.width || box.height || raw.trim()) hits.push(range);
+              } catch (e) {}
+              from = at + Math.max(1, q.length);
+              if (hits.length > 400) break;
+            }
+            if (hits.length > 400) break;
+          }
+          if (!hits.length) return "none";
+          const vh = window.innerHeight || 800;
+          const visible = hits.map(function(r){
+            const b = r.getBoundingClientRect();
+            return b.bottom > 4 && b.top < vh - 4;
+          });
+          let pick = -1;
+          if (!back) {
+            for (let i = 0; i < hits.length; i++) {
+              const b = hits[i].getBoundingClientRect();
+              if (b.top > vh - 4) { pick = i; break; }
+            }
+          } else {
+            for (let i = hits.length - 1; i >= 0; i--) {
+              const b = hits[i].getBoundingClientRect();
+              if (b.bottom < 4) { pick = i; break; }
+            }
+          }
+          if (pick < 0) {
+            pick = back ? 0 : hits.length - 1;
+          }
+          const range = hits[pick];
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          const box = range.getBoundingClientRect();
+          window.scrollTo({top: window.scrollY + box.top - 80, behavior: "smooth"});
+          const outside = visible.filter(function(v){ return !v; }).length;
+          return "ok:" + (pick + 1) + "/" + hits.length + " outside:" + outside;
+        })(%s, %s)
+        """ % (json.dumps(q), "true" if backward else "false")
+        def done(res):
+            if not res or res == "none" or res == "empty":
+                self.log("No match outside the view")
+            else:
+                self.log("Outside view · " + str(res).replace("ok:", "match "))
+        b.page().runJavaScript(js, done)
+
+    def toggle_ink(self):
+        b = self.current_browser()
+        if not b:
+            return
+        if self.ink is not None:
+            self.ink.hide()
+            self.ink.deleteLater()
+            self.ink = None
+            self.log("Annotation off")
+            return
+        self.ink = PdfInk(b)
+        self.ink.setGeometry(b.rect())
+        try:
+            b.installEventFilter(self)
+        except Exception:
+            pass
+        self.ink.show()
+        self.ink.raise_()
+        self.log("Draw to highlight. Click again for a note. Ctrl+Alt+N hides it.", notify=True)
+
+    def save_annotated(self):
+        b = self.current_browser()
+        if not b:
+            return
+        folder = os.path.join(os.path.expanduser("~"), "Downloads")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "sloth-annotated.png")
+        target = b
+        if self.ink is not None:
+            target = b
+        shot = b.grab()
+        if self.ink is not None and self.ink.isVisible():
+            painter = QPainter(shot)
+            painter.drawPixmap(0, 0, self.ink.grab())
+            painter.end()
+        shot.save(path, "PNG")
+        self.log("Saved " + path, notify=True)
+        return path
+
+    def save_to_drive(self):
+        path = self.save_annotated()
+        if not path:
+            return
+        QGuiApplication.clipboard().setText(path)
+        from PyQt6.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl("https://drive.google.com/drive/my-drive"))
+        self.log("Snapshot copied. Drop " + os.path.basename(path) + " into Drive.", notify=True)
+
+    def speak_page(self):
+        b = self.current_browser()
+        if not b:
+            return
+        if QTextToSpeech is None:
+            self.log("Read-aloud needs PyQt6 text-to-speech. The reader still works.", notify=True)
+            self.toggle_reader()
+            return
+        if not hasattr(self, "_tts") or self._tts is None:
+            try:
+                self._tts = QTextToSpeech(self)
+            except Exception as e:
+                self.log("Speech failed: " + str(e))
+                return
+        def done(text):
+            say = (text or "").strip()
+            if not say:
+                self.log("Nothing to read")
+                return
+            try:
+                self._tts.say(say[:5000])
+                self.log("Reading aloud", notify=True)
+            except Exception as e:
+                self.log(str(e))
+        b.page().runJavaScript("(document.querySelector('article')||document.body).innerText", done)
+
+    def show_collections(self):
+        boards = dict(self.config_manager.get("collections") or {})
+        if not boards:
+            boards = {"Inbox": []}
+        d = QDialog(self)
+        d.setWindowTitle("Collections")
+        d.resize(560, 460)
+        lay = QVBoxLayout(d)
+        row = QHBoxLayout()
+        pick = QComboBox()
+        pick.addItems(list(boards.keys()))
+        newb = QPushButton("New board")
+        row.addWidget(pick)
+        row.addWidget(newb)
+        lay.addLayout(row)
+        lst = QListWidget()
+        lay.addWidget(lst)
+        def refill():
+            lst.clear()
+            for it in boards.get(pick.currentText(), []):
+                if not isinstance(it, dict):
+                    continue
+                item = QListWidgetItem((it.get("title") or it.get("url") or "note")[:90])
+                item.setToolTip(it.get("url") or it.get("note") or "")
+                lst.addItem(item)
+        def add_board():
+            name, ok = QInputDialog.getText(d, "Board", "Name")
+            if ok and name.strip():
+                boards.setdefault(name.strip(), [])
+                pick.addItem(name.strip())
+                pick.setCurrentText(name.strip())
+        pick.currentTextChanged.connect(lambda _: refill())
+        newb.clicked.connect(add_board)
+        def clip():
+            b = self.current_browser()
+            if not b:
+                return
+            board = pick.currentText() or "Inbox"
+            boards.setdefault(board, []).append({
+                "title": b.title() or b.url().toString(),
+                "url": b.url().toString(),
+                "note": "",
+                "added": time.strftime("%Y-%m-%d %H:%M"),
+            })
+            self.config_manager.set("collections", boards)
+            refill()
+        def open_item(item):
+            tip = item.toolTip()
+            if tip.startswith("http") or tip.startswith("sloth:") or tip.startswith("file:"):
+                self.add_tab(QUrl(tip))
+        buttons = QHBoxLayout()
+        clip_btn = QPushButton("Clip this page")
+        clip_btn.clicked.connect(clip)
+        close = QPushButton("Close")
+        close.clicked.connect(d.accept)
+        buttons.addWidget(clip_btn)
+        buttons.addWidget(close)
+        lay.addLayout(buttons)
+        lst.itemDoubleClicked.connect(open_item)
+        refill()
+        d.exec()
+        self.config_manager.set("collections", boards)
+
+    def clip_to_collection(self):
+        boards = dict(self.config_manager.get("collections") or {})
+        boards.setdefault("Inbox", [])
+        b = self.current_browser()
+        if not b:
+            return
+        boards["Inbox"].append({
+            "title": b.title() or b.url().toString(),
+            "url": b.url().toString(),
+            "added": time.strftime("%Y-%m-%d %H:%M"),
+        })
+        self.config_manager.set("collections", boards)
+        self.log("Clipped to Inbox", notify=True)
+
+    def show_feeds(self):
+        feeds = list(self.config_manager.get("feeds") or [])
+        d = QDialog(self)
+        d.setWindowTitle("Feeds")
+        d.resize(640, 480)
+        lay = QVBoxLayout(d)
+        row = QHBoxLayout()
+        url_edit = QLineEdit()
+        url_edit.setPlaceholderText("https://example.com/feed.xml")
+        add = QPushButton("Follow")
+        row.addWidget(url_edit)
+        row.addWidget(add)
+        lay.addLayout(row)
+        lst = QListWidget()
+        lay.addWidget(lst)
+        def add_feed():
+            u = url_edit.text().strip()
+            if not u:
+                return
+            if not u.startswith("http"):
+                u = "https://" + u
+            if u not in feeds:
+                feeds.append(u)
+                self.config_manager.set("feeds", feeds)
+            refresh()
+        def refresh():
+            lst.clear()
+            for feed in feeds:
+                try:
+                    r = requests.get(feed, timeout=8, headers={"User-Agent": "SlothWeb"})
+                    r.raise_for_status()
+                    root = ET.fromstring(r.content)
+                except Exception as e:
+                    item = QListWidgetItem(feed + " — " + str(e)[:80])
+                    lst.addItem(item)
+                    continue
+                nodes = root.findall(".//item") or root.findall(".//{http://www.w3.org/2005/Atom}entry")
+                for node in nodes[:12]:
+                    title = (node.findtext("title") or node.findtext("{http://www.w3.org/2005/Atom}title") or "Untitled").strip()
+                    link = node.findtext("link") or ""
+                    if not link:
+                        link_el = node.find("{http://www.w3.org/2005/Atom}link")
+                        if link_el is not None:
+                            link = link_el.attrib.get("href") or ""
+                    item = QListWidgetItem(title[:100])
+                    item.setToolTip(link)
+                    lst.addItem(item)
+        add.clicked.connect(add_feed)
+        lst.itemDoubleClicked.connect(lambda it: self.add_tab(QUrl(it.toolTip())) if it.toolTip().startswith("http") else None)
+        if feeds:
+            refresh()
+        d.exec()
+
+    def save_layout(self):
+        name, ok = QInputDialog.getText(self, "Save layout", "Name this desktop")
+        if not ok or not name.strip():
+            return
+        wins = []
+        for w in QApplication.topLevelWidgets():
+            if not isinstance(w, Browser):
+                continue
+            tabs = []
+            for i in range(w.tabs.count()):
+                view = w.tabs.widget(i)
+                if not view or not hasattr(view, "url"):
+                    continue
+                tabs.append({"url": view.url().toString(), "title": w.tabs.tabText(i)})
+            g = w.geometry()
+            wins.append({"tabs": tabs, "geometry": [g.x(), g.y(), g.width(), g.height()]})
+        layouts = dict(self.config_manager.get("layouts") or {})
+        layouts[name.strip()] = wins
+        self.config_manager.set("layouts", layouts)
+        self.log("Saved layout " + name.strip(), notify=True)
+
+    def restore_layout(self):
+        layouts = dict(self.config_manager.get("layouts") or {})
+        if not layouts:
+            self.log("No saved layouts")
+            return
+        name, ok = QInputDialog.getItem(self, "Restore layout", "Layout", list(layouts.keys()), 0, False)
+        if not ok or not name:
+            return
+        wins = layouts.get(name) or []
+        if not wins:
+            return
+        first = True
+        for spec in wins:
+            tabs = spec.get("tabs") or []
+            if first:
+                host = self
+                guard = 0
+                while host.tabs.count() > 1 and guard < 40:
+                    before = host.tabs.count()
+                    host.close_tab(0)
+                    if host.tabs.count() >= before:
+                        break
+                    guard += 1
+                if tabs and host.tabs.count() == 1:
+                    view = host.tabs.widget(0)
+                    if view is not None and hasattr(view, "setUrl"):
+                        view.setUrl(QUrl(tabs[0].get("url") or "sloth://home"))
+                    tabs = tabs[1:]
+                first = False
+            else:
+                start = tabs[0]["url"] if tabs else "sloth://home"
+                host = self.spawn_window(start_url=QUrl(start))
+                tabs = tabs[1:]
+            for tab in tabs:
+                u = tab.get("url") or "sloth://home"
+                host.add_tab(QUrl(u))
+            geo = spec.get("geometry") or []
+            if len(geo) == 4:
+                host.setGeometry(*geo)
+        self.log("Restored " + name, notify=True)
 
     def toggle_split(self):
         if self.split_pane is not None:
@@ -8407,6 +10460,167 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
         view.setUrl(b.url())
         v.addWidget(view)
         dlg.show()
+
+    def add_to_reading_list(self):
+        b = self.current_browser()
+        if not b:
+            return
+        items = list(self.config_manager.get("reading_list") or [])
+        url = b.url().toString()
+        if not any(isinstance(x, dict) and x.get("url") == url for x in items):
+            items.append({"title": b.title() or url, "url": url, "added": time.strftime("%Y-%m-%d %H:%M")})
+            self.config_manager.set("reading_list", items[-200:])
+        self.log("Saved to reading list", notify=True)
+
+    def show_reading_list(self):
+        d = QDialog(self)
+        d.setWindowTitle("Reading list")
+        d.resize(480, 420)
+        lay = QVBoxLayout(d)
+        lst = QListWidget()
+        lay.addWidget(lst)
+        items = list(self.config_manager.get("reading_list") or [])
+        for it in reversed(items):
+            if not isinstance(it, dict):
+                continue
+            row = QListWidgetItem((it.get("title") or it.get("url") or "")[:80])
+            row.setToolTip(it.get("url") or "")
+            lst.addItem(row)
+        def open_item(row):
+            u = row.toolTip()
+            if u:
+                self.add_tab(QUrl(u))
+                d.accept()
+        lst.itemDoubleClicked.connect(open_item)
+        row = QHBoxLayout()
+        add = QPushButton("Save this page")
+        add.clicked.connect(lambda: (self.add_to_reading_list(), d.accept(), self.show_reading_list()))
+        close = QPushButton("Close")
+        close.clicked.connect(d.accept)
+        row.addWidget(add)
+        row.addWidget(close)
+        lay.addLayout(row)
+        d.exec()
+
+    def show_notes(self):
+        if hasattr(self, "sidebar"):
+            self.sidebar.show()
+            if hasattr(self, "sidebar_tabs") and hasattr(self, "sidebar_scratchpad"):
+                self.sidebar_tabs.setCurrentWidget(self.sidebar_scratchpad)
+                self.sidebar_scratchpad.setFocus()
+                return
+        d = QDialog(self)
+        d.setWindowTitle("Scratchpad")
+        d.resize(440, 360)
+        lay = QVBoxLayout(d)
+        box = QTextEdit()
+        box.setPlainText(self.config_manager.get("scratchpad") or "")
+        lay.addWidget(box)
+        save = QPushButton("Save")
+        def persist():
+            self.config_manager.set("scratchpad", box.toPlainText())
+            if hasattr(self, "sidebar_scratchpad"):
+                self.sidebar_scratchpad.blockSignals(True)
+                self.sidebar_scratchpad.setPlainText(box.toPlainText())
+                self.sidebar_scratchpad.blockSignals(False)
+            d.accept()
+        save.clicked.connect(persist)
+        lay.addWidget(save)
+        d.exec()
+
+    def show_transcript(self):
+        b = self.current_browser()
+        if not b:
+            return
+        url = b.url().toString()
+        d = QDialog(self)
+        d.setWindowTitle("Transcript")
+        d.resize(520, 560)
+        lay = QVBoxLayout(d)
+        box = QTextEdit()
+        box.setReadOnly(True)
+        box.setPlainText("Looking for captions…")
+        lay.addWidget(box)
+        copy = QPushButton("Copy")
+        copy.clicked.connect(lambda: QApplication.clipboard().setText(box.toPlainText()))
+        lay.addWidget(copy)
+        d.show()
+
+        def finish(text):
+            box.setPlainText(text or "No captions on this page. Play the video first, or open a YouTube video that has a transcript.")
+
+        yt = self._youtube_transcript(url)
+        if yt:
+            finish(yt)
+            return
+
+        js = """
+        (function(){
+          const lines = [];
+          document.querySelectorAll('video, audio').forEach(function(v){
+            try {
+              const tracks = v.textTracks || [];
+              for (let i = 0; i < tracks.length; i++) {
+                const t = tracks[i];
+                try { t.mode = 'hidden'; } catch (e) {}
+                const cues = t.cues || [];
+                for (let j = 0; j < cues.length; j++) {
+                  const c = cues[j];
+                  if (c && c.text) lines.push(c.text);
+                }
+              }
+            } catch (e) {}
+          });
+          if (lines.length) return lines.join('\\n');
+          const ytt = document.querySelectorAll('ytd-transcript-segment-renderer, .ytd-transcript-segment-renderer');
+          if (ytt.length) {
+            return Array.from(ytt).map(function(n){ return n.innerText; }).join('\\n');
+          }
+          return '';
+        })()
+        """
+        try:
+            b.page().runJavaScript(js, finish)
+        except Exception:
+            finish("")
+
+    def _youtube_transcript(self, url):
+        m = re.search(r"(?:v=|youtu\.be/|/shorts/)([A-Za-z0-9_-]{11})", url or "")
+        if not m:
+            return ""
+        vid = m.group(1)
+        try:
+            html = requests.get(
+                "https://www.youtube.com/watch?v=" + vid,
+                timeout=18,
+                headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"},
+            ).text
+        except Exception:
+            return ""
+        tracks = re.findall(r'"baseUrl":"(https:[^"]+timedtext[^"]+)"', html)
+        if not tracks:
+            tracks = re.findall(r"https:\\/\\/www\\.youtube\\.com\\/api\\/timedtext[^\"\\\\]+", html)
+            tracks = [t.replace("\\/", "/").replace("\\u0026", "&") for t in tracks]
+        else:
+            tracks = [t.replace("\\u0026", "&").replace("\\/", "/") for t in tracks]
+        for raw in tracks[:4]:
+            try:
+                xml = requests.get(raw, timeout=12, headers={"User-Agent": "Mozilla/5.0"}).text
+            except Exception:
+                continue
+            bits = re.findall(r"<text[^>]*>(.*?)</text>", xml, flags=re.S)
+            if not bits:
+                bits = re.findall(r'"text":\s*"([^"]+)"', xml)
+            if bits:
+                out = []
+                for bit in bits:
+                    bit = re.sub(r"<[^>]+>", "", bit)
+                    bit = html_lib.unescape(bit)
+                    if bit.strip():
+                        out.append(bit.strip())
+                if out:
+                    return "\n".join(out)
+        return ""
 
     def apply_zen_compact(self):
         zen = bool(self.config_manager.get("zen_compact", False))
@@ -8518,6 +10732,7 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
                 s.setAttribute(getattr(QWebEngineSettings.WebAttribute, attr), val)
         if hasattr(self, "ad_interceptor"):
             self.ad_interceptor.mask_ip = bool(self.config_manager.get("mask_ip", False)) or bool(self.config_manager.get("webrtc_shield", False))
+            self.ad_interceptor.decode_images = bool(self.config_manager.get("decode_exotic_images", True))
 
     def restore_session(self):
         if not bool(self.config_manager.get("restore_session", True)):
@@ -8527,20 +10742,27 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
             return
         opened = 0
         first = True
-        for u in urls[:24]:
-            u = str(u).strip()
+        for item in urls[:24]:
+            container = None
+            if isinstance(item, dict):
+                u = str(item.get("url") or "").strip()
+                container = item.get("container") or None
+            else:
+                u = str(item).strip()
             if not u:
                 continue
             try:
-                if first and self.tabs.count() >= 1:
+                q = QUrl(u)
+                if first and self.tabs.count() >= 1 and not container:
                     w = self.tabs.widget(0)
                     if isinstance(w, QWebEngineView):
-                        w.setUrl(QUrl(u))
+                        w.setUrl(q)
                     else:
-                        self.add_tab(QUrl(u))
+                        self.add_tab(q)
                     first = False
                 else:
-                    self.add_tab(QUrl(u))
+                    self.add_tab(q, container=container)
+                    first = False
                 opened += 1
             except Exception:
                 pass
@@ -8559,7 +10781,10 @@ chrome.i18n=chrome.i18n||{getMessage:function(k){return k;},getUILanguage:functi
                     for i in range(w.tabs.count()):
                         tw = w.tabs.widget(i)
                         if tw and hasattr(tw, "url"):
-                            urls.append(tw.url().toString())
+                            urls.append({
+                                "url": tw.url().toString(),
+                                "container": getattr(tw, "container", None),
+                            })
                 self.config_manager.set("session_urls", urls)
         except Exception:
             pass
@@ -8617,6 +10842,7 @@ class AppBrowser(QMainWindow):
         if not hasattr(profile, "_sloth_injected"):
             profile.scripts().insert(CompatibilityPolyfill())
             profile.scripts().insert(ChromeStoreCloak())
+            profile.scripts().insert(ExoticImageScript())
             profile.scripts().insert(CosmeticFilter())
             profile.scripts().insert(PageCustomizerScript())
             profile.scripts().insert(CustomScrollbarScript(self.accent_color))
@@ -8668,6 +10894,11 @@ class AppBrowser(QMainWindow):
 
 
 if __name__ == "__main__":
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
     def _crash_log(text):
         try:
             d = os.path.join(os.path.expanduser("~"), ".sloth_web")
@@ -8684,8 +10915,11 @@ if __name__ == "__main__":
     sys.excepthook = lambda t, v, tb: _crash_log("".join(traceback.format_exception(t, v, tb)))
 
     try:
-        print("Sloth Web 3.1 starting… Python", sys.version)
-        sys.stdout.flush()
+        print("Sloth Web 3.2 starting… Python", sys.version)
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
         os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
         if sys.platform == "win32":
             os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
@@ -8699,12 +10933,27 @@ if __name__ == "__main__":
                 sys.argv.append(fl)
 
         scheme = QWebEngineUrlScheme(b"sloth")
-        flags = QWebEngineUrlScheme.Flag.LocalScheme | QWebEngineUrlScheme.Flag.LocalAccessAllowed | QWebEngineUrlScheme.Flag.CorsEnabled
+        flags = (
+            QWebEngineUrlScheme.Flag.LocalScheme
+            | QWebEngineUrlScheme.Flag.LocalAccessAllowed
+            | QWebEngineUrlScheme.Flag.CorsEnabled
+            | QWebEngineUrlScheme.Flag.SecureScheme
+        )
         extra = getattr(QWebEngineUrlScheme.Flag, "FetchApiAllowed", None)
         if extra is not None:
             flags = flags | extra
         scheme.setFlags(flags)
         QWebEngineUrlScheme.registerScheme(scheme)
+        pages_scheme = QWebEngineUrlScheme(b"pages")
+        pages_flags = QWebEngineUrlScheme.Flag.SecureScheme | QWebEngineUrlScheme.Flag.CorsEnabled
+        if extra is not None:
+            pages_flags = pages_flags | extra
+        pages_scheme.setFlags(pages_flags)
+        try:
+            pages_scheme.setSyntax(QWebEngineUrlScheme.Syntax.Host)
+        except Exception:
+            pass
+        QWebEngineUrlScheme.registerScheme(pages_scheme)
 
         try:
             QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
@@ -8714,6 +10963,10 @@ if __name__ == "__main__":
         app = QApplication(sys.argv)
         app.setApplicationName("Sloth Web")
         app.setOrganizationName("SlothWeb")
+        try:
+            persist_default_profile()
+        except Exception as e:
+            print("profile persist skipped:", e)
 
         app_url = None
         for arg in sys.argv:
