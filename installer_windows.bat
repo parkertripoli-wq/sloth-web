@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 title Sloth Web 3.0 installer
 echo ========================================
-echo   Sloth Web 3.1  —  Windows installer
+echo   Sloth Web 3.2  —  Windows installer
 echo   Reinstalls even if an older copy is already there.
 echo ========================================
 echo.
@@ -66,16 +66,16 @@ if not exist "%VPY%" (
 )
 if not exist "%VPYW%" set "VPYW=%VPY%"
 
-echo Installing PyQt6, WebEngine, and requests...
+echo Installing PyQt6, WebEngine, requests, and image decoders...
 "%VPY%" -m pip install --upgrade pip
-"%VPY%" -m pip install PyQt6 PyQt6-WebEngine requests
+"%VPY%" -m pip install PyQt6 PyQt6-WebEngine requests pillow pillow-heif pillow-jxl-plugin
 if errorlevel 1 (
     echo.
     echo Module install failed. Retrying once...
     "%VPY%" -m pip install --upgrade pip
-    "%VPY%" -m pip install PyQt6 PyQt6-WebEngine requests
+    "%VPY%" -m pip install PyQt6 PyQt6-WebEngine requests pillow pillow-heif pillow-jxl-plugin
 )
-"%VPY%" -c "import PyQt6, PyQt6.QtWebEngineWidgets, requests; print('modules ok')"
+"%VPY%" -c "import PyQt6, PyQt6.QtWebEngineWidgets, requests, PIL, pillow_heif, pillow_jxl; print('modules ok')"
 if errorlevel 1 (
     echo.
     echo Python modules did not install. Scroll up for the pip error.
@@ -86,10 +86,12 @@ if errorlevel 1 (
 
 :: ---- always replace the browser file (old install is not skipped) ----
 echo.
-echo Installing Sloth Web 3.1 over any older copy...
+echo Installing Sloth Web 3.2 over any older copy...
 set "GOT="
-if exist "%~dp0SlothWeb-3.1.py" copy /y "%~dp0SlothWeb-3.1.py" "%INSTALL_DIR%\SlothWeb.py" >nul && set "GOT=1"
+if exist "%~dp0SlothWeb-3.2.py" copy /y "%~dp0SlothWeb-3.2.py" "%INSTALL_DIR%\SlothWeb.py" >nul && set "GOT=1"
+if not defined GOT if exist "%~dp0SlothWeb-3.1.py" copy /y "%~dp0SlothWeb-3.1.py" "%INSTALL_DIR%\SlothWeb.py" >nul && set "GOT=1"
 if not defined GOT if exist "%~dp0bwsr.py" copy /y "%~dp0bwsr.py" "%INSTALL_DIR%\SlothWeb.py" >nul && set "GOT=1"
+if not defined GOT if exist "%USERPROFILE%\Downloads\SlothWeb-3.2.py" copy /y "%USERPROFILE%\Downloads\SlothWeb-3.2.py" "%INSTALL_DIR%\SlothWeb.py" >nul && set "GOT=1"
 if not defined GOT if exist "%USERPROFILE%\Downloads\SlothWeb-3.1.py" copy /y "%USERPROFILE%\Downloads\SlothWeb-3.1.py" "%INSTALL_DIR%\SlothWeb.py" >nul && set "GOT=1"
 if not defined GOT (
     echo Downloading bwsr.py from GitHub...
@@ -97,8 +99,8 @@ if not defined GOT (
     if not errorlevel 1 set "GOT=1"
 )
 if not defined GOT (
-    echo Could not find Sloth Web 3.1.
-    echo Put SlothWeb-3.1.py in the same folder as this installer and run it again.
+    echo Could not find Sloth Web 3.2.
+    echo Put SlothWeb-3.2.py in the same folder as this installer and run it again.
     pause
     exit /b 1
 )
