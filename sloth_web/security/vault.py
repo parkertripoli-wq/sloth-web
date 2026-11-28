@@ -21,14 +21,19 @@ from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 class Vault:
     """Encrypts password entries at rest; key derived from user passphrase + salt."""
 
-    SALT_FILE = Path.home() / ".sloth_web" / "vault.salt"
-    DATA_FILE = Path.home() / ".sloth_web" / "vault.enc"
-    VERIFIER_FILE = Path.home() / ".sloth_web" / "vault.verify"
     ITERATIONS = 600_000
     VERIFIER_INPUT = b"sloth-web-vault-verifier-v1"
 
-    def __init__(self, passphrase: str | None = None):
+    def __init__(
+        self,
+        passphrase: str | None = None,
+        base_dir: Path | str | None = None,
+    ):
         self._fernet: Fernet | None = None
+        base = Path(base_dir) if base_dir else Path.home() / ".sloth_web"
+        self.SALT_FILE = base / "vault.salt"
+        self.DATA_FILE = base / "vault.enc"
+        self.VERIFIER_FILE = base / "vault.verify"
         if passphrase:
             self.unlock(passphrase)
 
