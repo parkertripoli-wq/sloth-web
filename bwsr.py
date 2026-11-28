@@ -4445,7 +4445,7 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                         s = QWebEngineScript()
                         s.setSourceCode(r.text)
                         s.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
-                        s.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+                        s.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
                         s.setRunsOnSubFrames(True)
                         QWebEngineProfile.defaultProfile().scripts().insert(s)
                         
@@ -4995,7 +4995,7 @@ class CosmeticFilter(QWebEngineScript):
         super().__init__()
         self.setName("CosmeticFilter")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         css = """
             .adbox, .banner_ads, .adsbox, .textads, .video-ads, #masthead-ad, 
@@ -5049,7 +5049,7 @@ class ExoticImageScript(QWebEngineScript):
         super().__init__()
         self.setName("ExoticImageScript")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(True)
         self.setSourceCode(r"""
 (function(){
@@ -5186,7 +5186,7 @@ class ChromeStoreCloak(QWebEngineScript):
         super().__init__()
         self.setName("ChromeStoreCloak")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         ua = Platform.get_user_agent()
         plat = Platform.get_platform_string()
@@ -5460,7 +5460,7 @@ class PageCustomizerScript(QWebEngineScript):
         super().__init__()
         self.setName("PageCustomizerScript")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         js = """
         (function() {
@@ -5585,7 +5585,7 @@ class CustomScrollbarScript(QWebEngineScript):
         super().__init__()
         self.setName("CustomScrollbarScript")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         css = f"""
             ::-webkit-scrollbar {{
@@ -5632,7 +5632,7 @@ class CompatibilityPolyfill(QWebEngineScript):
         super().__init__()
         self.setName("CompatibilityPolyfill")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         js = """
         (function() {
@@ -5669,7 +5669,7 @@ class FingerprintProtectionScript(QWebEngineScript):
         super().__init__()
         self.setName("FingerprintProtection")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         js = """
         (function() {
@@ -5705,7 +5705,7 @@ class IpSpoofScript(QWebEngineScript):
         super().__init__()
         self.setName("IpSpoof")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         if not enabled:
             self.setSourceCode("(function(){})();")
@@ -5769,7 +5769,7 @@ class CursorInjectionScript(QWebEngineScript):
         super().__init__()
         self.setName("CursorInjection")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         
         cursors = {
@@ -7114,7 +7114,7 @@ class Browser(QMainWindow):
                         s.setName("sloth-js:" + name)
                         s.setSourceCode(code)
                         s.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
-                        s.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+                        s.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
                         s.setRunsOnSubFrames(True)
                         QWebEngineProfile.defaultProfile().scripts().insert(s)
                         count += 1
@@ -7843,7 +7843,7 @@ class Browser(QMainWindow):
             bridge = QWebEngineScript()
             bridge.setName("SlothPassBridge")
             bridge.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-            bridge.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+            bridge.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
             bridge.setRunsOnSubFrames(False)
             bridge.setSourceCode("window.slothPass={request:function(h){console.log('SLOTH_PASS_GET:'+(h||location.host));},save:function(u,p){console.log('SLOTH_PASS_SAVE:'+location.host+'::'+u+'::'+p);}};")
             profile.scripts().insert(bridge)
@@ -9475,7 +9475,7 @@ oLink.Save
             s.setName("sloth-ext:" + os.path.basename(ext_dir) + ":" + str(cs.get("js")))
             s.setSourceCode("\n".join(code_parts))
             s.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
-            s.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+            s.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
             s.setRunsOnSubFrames(bool(cs.get("all_frames")))
             try:
                 QWebEngineProfile.defaultProfile().scripts().insert(s)
