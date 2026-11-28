@@ -715,6 +715,13 @@ class UpdateManager:
         self.local_version = __version__
 
     def script_path(self):
+        """Locate this .py file for self-update.
+
+        Heuristic: sys.argv[0] then __file__.  For frozen executables
+        (PyInstaller) or installed packages this may be unreliable;
+        consider proper packaging (pip install) instead of in-place
+        self-replacement for production deployments.
+        """
         candidates = []
         if sys.argv and sys.argv[0]:
             candidates.append(os.path.abspath(sys.argv[0]))
@@ -777,7 +784,10 @@ class UpdateManager:
         if len(data) < 20000 or b"class Browser" not in data or b"PyQt6" not in data:
             raise RuntimeError("The file from GitHub does not look like Sloth Web.")
 
-        # Fetch the Ed25519 signature for verification
+        # NOTE: TLS certificate pinning is not implemented here; defense-in-depth
+        # is provided by Ed25519 signature verification in _verify_signature().
+        # A MITM cannot serve a malicious payload because the signature check
+        # would reject it before any code is written or executed.
         sig_response = requests.get(
             self.SIG_URL,
             timeout=40,
