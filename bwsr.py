@@ -697,9 +697,18 @@ class RuntimeDeps(QThread):
 
 
 class UpdateManager:
-    """Replace this .py from GitHub. Does not use the browser download box."""
+    """Replace this .py from GitHub. Does not use the browser download box.
+
+    All updates are verified with an Ed25519 signature before being
+    written to disk or executed. Unsigned or tampered payloads are rejected.
+    """
 
     SOURCE_URL = "https://raw.githubusercontent.com/parkertripoli-wq/sloth-web/refs/heads/main/bwsr.py"
+    SIG_URL = SOURCE_URL + ".sig"
+
+    # Ed25519 public key (base64) — rotated via the release process.
+    # Only code signed with the corresponding private key can be installed.
+    PUBLIC_KEY_B64: str = "BASE64_ENCODED_ED25519_PUBLIC_KEY_HERE"
 
     def __init__(self, parent):
         self.parent = parent
@@ -724,7 +733,7 @@ class UpdateManager:
             if time.time() - last < 6 * 3600:
                 return
         try:
-            remote = self._fetch()
+            remote, signature = self._fetch()
         except Exception as e:
             if force:
                 QMessageBox.warning(self.parent, "Update Error", f"Could not download the update:\n{e}")
@@ -752,7 +761,7 @@ class UpdateManager:
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        self._install_bytes(remote)
+        self._install_bytes(remote, signature)
 
     def download_and_install(self, version=None):
         self.check_for_updates(force=True)
@@ -767,9 +776,19 @@ class UpdateManager:
         data = response.content
         if len(data) < 20000 or b"class Browser" not in data or b"PyQt6" not in data:
             raise RuntimeError("The file from GitHub does not look like Sloth Web.")
-        return data
 
-    def _install_bytes(self, data):
+        # Fetch the Ed25519 signature for verification
+        sig_response = requests.get(
+            self.SIG_URL,
+            timeout=40,
+            headers={"User-Agent": "SlothWeb-Updater", "Cache-Control": "no-cache"},
+        )
+        sig_response.raise_for_status()
+        signature = sig_response.content
+
+        return data, signature
+
+    def _install_bytes(self, data, signature):
         dest = self.script_path()
         if not dest or not dest.lower().endswith(".py"):
             QMessageBox.warning(
@@ -778,6 +797,19 @@ class UpdateManager:
                 "Sloth Web could not find its own .py file to replace.\nRun it with: python bwsr.py",
             )
             return
+
+        # Verify Ed25519 signature before writing or executing anything
+        if not self._verify_signature(data, signature):
+            QMessageBox.warning(
+                self.parent,
+                "Update Rejected",
+                "Update signature verification failed.\n"
+                "The update payload was not signed with the trusted key or has been tampered with.\n"
+                "Installation aborted for your safety.",
+            )
+            self.parent.log("Update rejected: invalid signature.")
+            return
+
         folder = os.path.dirname(dest)
         tmp = os.path.join(folder, ".sloth-update.py")
         try:
@@ -798,6 +830,23 @@ class UpdateManager:
             console = os.path.join(os.path.dirname(python), "python.exe")
             if os.path.exists(console):
                 python = console
+
+    def _verify_signature(self, code: bytes, sig: bytes) -> bool:
+        """Verify Ed25519 signature of the update payload."""
+        try:
+            from cryptography.exceptions import InvalidSignature
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            import base64
+
+            raw = base64.b64decode(self.PUBLIC_KEY_B64)
+            pubkey = Ed25519PublicKey.from_public_bytes(raw)
+            pubkey.verify(sig, code)
+            return True
+        except InvalidSignature:
+            return False
+        except Exception:
+            # Missing cryptography dep, bad key, or any other issue — reject
+            return False
         flags = 0
         if sys.platform == "win32":
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
