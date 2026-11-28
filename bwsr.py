@@ -4757,6 +4757,9 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
         self.mask_label = "slothwebiscool!"
         self.decode_images = True
         self.lock = threading.Lock()
+        # Ed25519 public key (base64) — set via release process.
+        # None = reject all remote lists until a real key is embedded.
+        self.ADBLOCK_PUBLIC_KEY_B64: str | None = None
         self.host_blacklist = set()
         self.tracker_blacklist = set()
         self.regex_blacklist = []
@@ -4817,37 +4820,87 @@ class AdBlockInterceptor(QWebEngineUrlRequestInterceptor):
                                 except: pass
         except: pass
 
+    def _verify_adblock_signature(self, code: bytes, sig: bytes) -> bool:
+        """Verify Ed25519 signature of an adblock list payload.
+
+        Returns False if:
+        - No public key is configured (ADBLOCK_PUBLIC_KEY_B64 is None)
+        - The signature is invalid (InvalidSignature)
+        - The key is malformed (binascii.Error, ValueError)
+        """
+        if self.ADBLOCK_PUBLIC_KEY_B64 is None:
+            return False
+        try:
+            from cryptography.exceptions import InvalidSignature
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            import base64
+            import binascii
+
+            raw = base64.b64decode(self.ADBLOCK_PUBLIC_KEY_B64)
+            pubkey = Ed25519PublicKey.from_public_bytes(raw)
+            pubkey.verify(sig, code)
+            return True
+        except InvalidSignature:
+            return False
+        except (binascii.Error, ValueError):
+            return False
+
     def fetch_remote_rules(self):
         all_new_rules = []
         for url in self.custom_list_urls:
             try:
                 r = requests.get(url, timeout=10)
-                if r.status_code == 200:
-                    lines = r.text.splitlines()
-                    for line in lines:
-                        line = line.strip()
-                        if not line or line.startswith(("!", "#", "[", " ")): continue
-                        
-                        domain = None
-                        if line.startswith("||") and "^" in line:
-                            domain = line[2:].split("^")[0].split("/")[0]
-                        elif line.startswith(("0.0.0.0", "127.0.0.1")):
-                            parts = line.split()
-                            if len(parts) >= 2: domain = parts[1]
-                        elif "." in line and "/" not in line and "*" not in line:
-                            domain = line
-                        
-                        if domain:
-                            with self.lock:
-                                self.host_blacklist.add(domain.lower())
-                            all_new_rules.append(domain.lower())
-            except: pass
-        
+                if r.status_code != 200:
+                    continue
+                data = r.content
+
+                # Fetch and verify Ed25519 signature before applying rules
+                sig_url = url + ".sig"
+                try:
+                    sig_r = requests.get(sig_url, timeout=10)
+                    signature = sig_r.content if sig_r.status_code == 200 else b""
+                except Exception:
+                    signature = b""
+
+                if not self._verify_adblock_signature(data, signature):
+                    # Unsigned or tampered list — reject for safety
+                    try:
+                        self.parent.log(
+                            f"Adblock list rejected: unsigned or tampered ({url})"
+                        )
+                    except Exception:
+                        pass
+                    continue
+
+                lines = data.decode("utf-8").splitlines()
+                for line in lines:
+                    line = line.strip()
+                    if not line or line.startswith(("!", "#", "[", " ")):
+                        continue
+
+                    domain = None
+                    if line.startswith("||") and "^" in line:
+                        domain = line[2:].split("^")[0].split("/")[0]
+                    elif line.startswith(("0.0.0.0", "127.0.0.1")):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            domain = parts[1]
+                    elif "." in line and "/" not in line and "*" not in line:
+                        domain = line
+
+                    if domain:
+                        with self.lock:
+                            self.host_blacklist.add(domain.lower())
+                        all_new_rules.append(domain.lower())
+            except Exception:
+                pass
+
         if all_new_rules:
             try:
                 with open(self.cache_file, "w") as f:
                     f.write("\n".join(set(all_new_rules)))
-            except: pass
+            except Exception:
+                pass
 
     def apply_ua(self, ua_type):
         if "Firefox" in (ua_type or ""):
