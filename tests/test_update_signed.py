@@ -21,16 +21,19 @@ def _make_keypair():
     return priv, pub_b64
 
 
-def _verify_signature(code: bytes, sig: bytes, public_key_b64: str) -> bool:
+def _verify_signature(code: bytes, sig: bytes, public_key_b64: str | None) -> bool:
     """Standalone copy of UpdateManager._verify_signature for testing."""
+    if public_key_b64 is None:
+        return False
     try:
+        import binascii
         raw = base64.b64decode(public_key_b64)
         pubkey = Ed25519PublicKey.from_public_bytes(raw)
         pubkey.verify(sig, code)
         return True
     except InvalidSignature:
         return False
-    except Exception:
+    except (binascii.Error, ValueError):
         return False
 
 
@@ -58,6 +61,11 @@ def test_verify_wrong_key():
     code = b"print('safe update')"
     sig2 = priv2.sign(code)
     assert _verify_signature(code, sig2, pub_b64_1) is False
+
+
+def test_verify_none_key_rejects():
+    """A None public key rejects all signatures (no updates until key configured)."""
+    assert _verify_signature(b"code", b"sig", None) is False
 
 
 def test_verify_placeholder_key_rejects():

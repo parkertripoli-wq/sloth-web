@@ -707,8 +707,8 @@ class UpdateManager:
     SIG_URL = SOURCE_URL + ".sig"
 
     # Ed25519 public key (base64) — rotated via the release process.
-    # Only code signed with the corresponding private key can be installed.
-    PUBLIC_KEY_B64: str = "BASE64_ENCODED_ED25519_PUBLIC_KEY_HERE"
+    # Set to None until a real key is embedded; updates are rejected until then.
+    PUBLIC_KEY_B64: str | None = None
 
     def __init__(self, parent):
         self.parent = parent
@@ -832,11 +832,24 @@ class UpdateManager:
                 python = console
 
     def _verify_signature(self, code: bytes, sig: bytes) -> bool:
-        """Verify Ed25519 signature of the update payload."""
+        """Verify Ed25519 signature of the update payload.
+
+        Returns False if:
+        - No public key is configured (PUBLIC_KEY_B64 is None)
+        - The signature is invalid (InvalidSignature)
+        - The key is malformed (binascii.Error, ValueError)
+
+        Raises:
+            ImportError: if cryptography is not installed
+        """
+        if self.PUBLIC_KEY_B64 is None:
+            self.parent.log("Update rejected: no public key configured (PUBLIC_KEY_B64 is None).")
+            return False
         try:
             from cryptography.exceptions import InvalidSignature
             from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
             import base64
+            import binascii
 
             raw = base64.b64decode(self.PUBLIC_KEY_B64)
             pubkey = Ed25519PublicKey.from_public_bytes(raw)
@@ -844,8 +857,9 @@ class UpdateManager:
             return True
         except InvalidSignature:
             return False
-        except Exception:
-            # Missing cryptography dep, bad key, or any other issue — reject
+        except (binascii.Error, ValueError) as exc:
+            # Malformed base64 or wrong key length — configuration bug
+            self.parent.log(f"Update rejected: invalid public key config: {exc}")
             return False
         flags = 0
         if sys.platform == "win32":
