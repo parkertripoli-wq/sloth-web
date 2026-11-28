@@ -827,15 +827,31 @@ class RuntimeDeps(QThread):
 
 
 class UpdateManager:
-    """Replace this .py from GitHub. Does not use the browser download box."""
+    """Replace this .py from GitHub. Does not use the browser download box.
+
+    All updates are verified with an Ed25519 signature before being
+    written to disk or executed. Unsigned or tampered payloads are rejected.
+    """
 
     SOURCE_URL = "https://raw.githubusercontent.com/parkertripoli-wq/sloth-web/refs/heads/main/bwsr.py"
+    SIG_URL = SOURCE_URL + ".sig"
+
+    # Ed25519 public key (base64) — rotated via the release process.
+    # Set to None until a real key is embedded; updates are rejected until then.
+    PUBLIC_KEY_B64: str | None = None
 
     def __init__(self, parent):
         self.parent = parent
         self.local_version = __version__
 
     def script_path(self):
+        """Locate this .py file for self-update.
+
+        Heuristic: sys.argv[0] then __file__.  For frozen executables
+        (PyInstaller) or installed packages this may be unreliable;
+        consider proper packaging (pip install) instead of in-place
+        self-replacement for production deployments.
+        """
         candidates = []
         if sys.argv and sys.argv[0]:
             candidates.append(os.path.abspath(sys.argv[0]))
@@ -854,7 +870,7 @@ class UpdateManager:
             if time.time() - last < 6 * 3600:
                 return
         try:
-            remote = self._fetch()
+            remote, signature = self._fetch()
         except Exception as e:
             if force:
                 QMessageBox.warning(self.parent, "Update Error", f"Could not download the update:\n{e}")
@@ -882,7 +898,7 @@ class UpdateManager:
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        self._install_bytes(remote)
+        self._install_bytes(remote, signature)
 
     def download_and_install(self, version=None):
         self.check_for_updates(force=True)
@@ -897,9 +913,22 @@ class UpdateManager:
         data = response.content
         if len(data) < 20000 or b"class Browser" not in data or b"PyQt6" not in data:
             raise RuntimeError("The file from GitHub does not look like Sloth Web.")
-        return data
 
-    def _install_bytes(self, data):
+        # NOTE: TLS certificate pinning is not implemented here; defense-in-depth
+        # is provided by Ed25519 signature verification in _verify_signature().
+        # A MITM cannot serve a malicious payload because the signature check
+        # would reject it before any code is written or executed.
+        sig_response = requests.get(
+            self.SIG_URL,
+            timeout=40,
+            headers={"User-Agent": "SlothWeb-Updater", "Cache-Control": "no-cache"},
+        )
+        sig_response.raise_for_status()
+        signature = sig_response.content
+
+        return data, signature
+
+    def _install_bytes(self, data, signature):
         dest = self.script_path()
         if not dest or not dest.lower().endswith(".py"):
             QMessageBox.warning(
@@ -908,26 +937,93 @@ class UpdateManager:
                 "Sloth Web could not find its own .py file to replace.\nRun it with: python bwsr.py",
             )
             return
+
+        # Verify Ed25519 signature before writing or executing anything
+        if not self._verify_signature(data, signature):
+            QMessageBox.warning(
+                self.parent,
+                "Update Rejected",
+                "Update signature verification failed.\n"
+                "The update payload was not signed with the trusted key or has been tampered with.\n"
+                "Installation aborted for your safety.",
+            )
+            self.parent.log("Update rejected: invalid signature.")
+            return
+
         folder = os.path.dirname(dest)
         tmp = os.path.join(folder, ".sloth-update.py")
+        backup = dest + ".bak"
         try:
             with open(tmp, "wb") as f:
                 f.write(data)
-            compile(data.decode("utf-8", "replace"), dest, "exec")
+            # Verify strict UTF-8 before any replace
+            data.decode("utf-8")
+            compile(data.decode("utf-8"), dest, "exec")
+            # Create backup for rollback
+            try:
+                os.replace(dest, backup)
+            except OSError:
+                pass  # no existing file is fine
             os.replace(tmp, dest)
         except Exception as e:
+            # Rollback if we created a backup and the replace succeeded partially
             try:
-                os.remove(tmp)
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            try:
+                if os.path.exists(backup) and not os.path.exists(dest):
+                    os.replace(backup, dest)
+                elif os.path.exists(backup):
+                    os.remove(backup)
             except Exception:
                 pass
             QMessageBox.warning(self.parent, "Update failed", str(e))
             return
+        # Clean up backup on success
+        try:
+            if os.path.exists(backup):
+                os.remove(backup)
+        except Exception:
+            pass
         self.parent.log(f"Updated {os.path.basename(dest)}. Restarting.", notify=True)
         python = sys.executable
         if sys.platform == "win32" and os.path.basename(python).lower() == "pythonw.exe":
             console = os.path.join(os.path.dirname(python), "python.exe")
             if os.path.exists(console):
                 python = console
+
+    def _verify_signature(self, code: bytes, sig: bytes) -> bool:
+        """Verify Ed25519 signature of the update payload.
+
+        Returns False if:
+        - No public key is configured (PUBLIC_KEY_B64 is None)
+        - The signature is invalid (InvalidSignature)
+        - The key is malformed (binascii.Error, ValueError)
+
+        Raises:
+            ImportError: if cryptography is not installed
+        """
+        if self.PUBLIC_KEY_B64 is None:
+            self.parent.log("Update rejected: no public key configured (PUBLIC_KEY_B64 is None).")
+            return False
+        try:
+            from cryptography.exceptions import InvalidSignature
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            import base64
+            import binascii
+
+            raw = base64.b64decode(self.PUBLIC_KEY_B64)
+            pubkey = Ed25519PublicKey.from_public_bytes(raw)
+            pubkey.verify(sig, code)
+            return True
+        except InvalidSignature:
+            return False
+        except (binascii.Error, ValueError) as exc:
+            # Malformed base64 or wrong key length — configuration bug
+            self.parent.log(f"Update rejected: invalid public key config: {exc}")
+            return False
         flags = 0
         if sys.platform == "win32":
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
