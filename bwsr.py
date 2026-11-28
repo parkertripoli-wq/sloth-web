@@ -44,6 +44,8 @@ import sqlite3
 import glob
 import xml.etree.ElementTree as ET
 
+from sloth_web.security.vault import Vault
+
 __version__ = "3.2"
 
 SHORTCUTS = [
@@ -361,28 +363,152 @@ class SuggestionWorker(QThread):
         self.suggestions_ready.emit(res)
 
 class PasswordManager:
+    """Backward-compatible wrapper around Vault.
+
+    All password entries are encrypted at rest via Fernet (AES-128-GCM).
+    The public API matches the original plaintext PasswordManager so every
+    call site keeps working unchanged.
+    """
+
     def __init__(self, filename):
         self.filename = filename
-        loaded = self.load()
-        self.passwords = loaded if isinstance(loaded, dict) else {}
+        self._vault = Vault()
+        # Lazy-unlock: vault is unlocked on first use via _ensure_unlocked()
+        self._unlocked = False
+        # Mirror in-memory for call sites that read .passwords directly
+        self.passwords = {}
 
-    def load(self):
+    def _prompt_passphrase(self, title: str, label: str) -> str | None:
+        """Prompt user for a passphrase via Qt dialog. Returns None if cancelled."""
+        from PyQt6.QtWidgets import QInputDialog, QApplication
+
+        app = QApplication.instance()
+        if app is None:
+            return None
+        text, ok = QInputDialog.getText(
+            None,
+            title,
+            label,
+            echo=QInputDialog.EchoMode.Password,
+        )
+        if not ok or not text:
+            return None
+        return text
+
+    def _ensure_unlocked(self):
+        if self._unlocked:
+            return
+        vault = self._vault
         try:
-            if os.path.exists(self.filename):
-                with open(self.filename, "r") as f:
-                    return json.load(f)
-        except Exception:
-            pass
-        return {}
+            if vault.is_initialized():
+                # Prompt for existing passphrase
+                passphrase = self._prompt_passphrase(
+                    "Unlock Sloth Web Vault",
+                    "Enter your vault passphrase to access saved passwords:",
+                )
+                if passphrase is None:
+                    # User cancelled — vault stays locked
+                    self._unlocked = False
+                    return
+                vault.unlock(passphrase)
+            else:
+                # First run — prompt user to create a passphrase
+                passphrase = self._prompt_passphrase(
+                    "Set Up Sloth Web Vault",
+                    "Create a passphrase to encrypt your saved passwords:",
+                )
+                if passphrase is None:
+                    # User cancelled — vault stays locked
+                    self._unlocked = False
+                    return
+                vault.initialize(passphrase)
+            self._load_into_memory()
+            self._migrate_legacy_passwords()
+            self._unlocked = True
+        except ValueError:
+            # Wrong passphrase — allow one retry
+            passphrase = self._prompt_passphrase(
+                "Unlock Sloth Web Vault",
+                "Incorrect passphrase. Try again:",
+            )
+            if passphrase is None:
+                self._unlocked = False
+                return
+            try:
+                vault.unlock(passphrase)
+                self._load_into_memory()
+                self._migrate_legacy_passwords()
+                self._unlocked = True
+            except ValueError:
+                self._unlocked = False
+                return
+
+    def _migrate_legacy_passwords(self):
+        """Migrate plaintext passwords.json into the encrypted vault, then shred it."""
+        import shutil
+
+        legacy_path = self.filename
+        if not legacy_path or not os.path.exists(legacy_path):
+            return
+        try:
+            with open(legacy_path, "r", encoding="utf-8") as f:
+                legacy = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            return  # nothing usable to migrate
+
+        if not isinstance(legacy, dict) or not legacy:
+            return
+
+        # Import entries into in-memory mirror (will be persisted on next _persist)
+        for site, entries in legacy.items():
+            if not isinstance(entries, list):
+                continue
+            self.passwords.setdefault(site, [])
+            for entry in entries:
+                if isinstance(entry, dict):
+                    self.passwords[site].append(entry)
+
+        # Persist merged data to encrypted vault
+        self._persist()
+
+        # Securely shred the plaintext file before deletion
+        try:
+            with open(legacy_path, "r+b") as f:
+                length = f.seek(0, 2)
+                f.seek(0)
+                f.write(os.urandom(length))
+                f.flush()
+                os.fsync(f.fileno())
+            os.remove(legacy_path)
+        except OSError:
+            pass  # best effort; file may be locked
+
+    def _load_into_memory(self):
+        self.passwords = {}
+        for site, entries in self._vault._read_encrypted().items():
+            self.passwords[site] = entries
+
+    def _persist(self):
+        self._vault._write_encrypted(self.passwords)
 
     def save(self):
         try:
-            with open(self.filename, "w") as f:
-                json.dump(self.passwords, f, indent=2)
+            self._ensure_unlocked()
+            self._persist()
+        except OSError as exc:
+            print(f"[PasswordManager] write failed: {exc}")
+        except Exception as exc:  # pragma: no cover - unexpected
+            print(f"[PasswordManager] unexpected error: {exc}")
+
+    def load(self):
+        try:
+            self._ensure_unlocked()
+            return dict(self.passwords)
         except Exception:
-            pass
+            return {}
 
     def add_password(self, site, username, password, note=""):
+        self._ensure_unlocked()
         if not isinstance(self.passwords, dict):
             self.passwords = {}
         if site not in self.passwords:
@@ -393,12 +519,13 @@ class PasswordManager:
                 p["pass"] = password
                 if note:
                     p["note"] = note
-                self.save()
+                self._persist()
                 return
         val.append({"user": username, "pass": password, "note": note or "", "kind": "password"})
-        self.save()
+        self._persist()
 
     def add_passkey(self, site, username):
+        self._ensure_unlocked()
         if not isinstance(self.passwords, dict):
             self.passwords = {}
         if site not in self.passwords:
@@ -411,10 +538,11 @@ class PasswordManager:
             "kind": "passkey",
             "cred_id": cred,
         })
-        self.save()
+        self._persist()
         return cred
 
     def find_for_site(self, site):
+        self._ensure_unlocked()
         if not site:
             return []
         site = site.lower()
@@ -425,12 +553,14 @@ class PasswordManager:
         return out
 
     def delete_password(self, site, index):
+        self._ensure_unlocked()
         if site in self.passwords and index < len(self.passwords[site]):
             self.passwords[site].pop(index)
             if not self.passwords[site]:
                 del self.passwords[site]
-            self.save()
+            self._persist()
             return True
+        return False
         return False
 
 class MailManager:
