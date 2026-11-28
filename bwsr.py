@@ -141,10 +141,9 @@ from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
 # WebEngine MUST be imported after AA_ShareOpenGLContexts on Windows or it exits with no traceback.
 if sys.platform == "win32":
-    os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
         "--enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization "
-        "--enable-zero-copy --num-raster-threads=4 --disable-features=RendererCodeIntegrity"
+        "--enable-zero-copy --num-raster-threads=4"
     )
     try:
         import PyQt6 as _pyqt6
@@ -11148,8 +11147,7 @@ if __name__ == "__main__":
             pass
         os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
         if sys.platform == "win32":
-            os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
-            os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-features=RendererCodeIntegrity")
+            os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "")
 
         config_path = os.path.join(os.path.expanduser("~"), ".sloth_web", "config.json")
         # Do not reuse old chromium_flags — they previously crashed Windows Chromium.
