@@ -6390,6 +6390,19 @@ class CRXInstaller:
         return manifest.get("options_ui", {}).get("page") or manifest.get("options_page") or ""
 
     @staticmethod
+    def _safe_extract(zf: zipfile.ZipFile, dest_dir: str) -> None:
+        """Safely extract all members of zipfile to dest_dir.
+        Mitigates zip slip (path traversal) attacks by validating that
+        every extracted path stays within dest_dir.
+        Raises ValueError if any member would escape dest_dir.
+        """
+        for member in zf.namelist():
+            target_path = os.path.abspath(os.path.join(dest_dir, member))
+            if not target_path.startswith(os.path.abspath(dest_dir) + os.sep) and target_path != os.path.abspath(dest_dir):
+                raise ValueError(f"CXR extraction blocked: path traversal attempt in '{member}'")
+        zf.extractall(dest_dir)
+
+    @staticmethod
     def install(crx_path, browser_ref=None):
         """Returns dict: ok, name, id, dir, popup, scripts, error."""
         result = {"ok": False, "name": "", "id": "", "dir": "", "popup": "", "scripts": [], "error": ""}
@@ -6405,7 +6418,7 @@ class CRXInstaller:
                 shutil.rmtree(ext_out_dir, ignore_errors=True)
             os.makedirs(ext_out_dir, exist_ok=True)
             with zipfile.ZipFile(io.BytesIO(zip_data)) as zf:
-                zf.extractall(ext_out_dir)
+                CRXInstaller._safe_extract(zf, ext_out_dir)
             manifest_path = os.path.join(ext_out_dir, "manifest.json")
             if not os.path.isfile(manifest_path):
                 # some CRXs nest one folder
