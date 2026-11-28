@@ -423,6 +423,7 @@ class PasswordManager:
                     return
                 vault.initialize(passphrase)
             self._load_into_memory()
+            self._migrate_legacy_passwords()
             self._unlocked = True
         except ValueError:
             # Wrong passphrase — allow one retry
@@ -436,10 +437,51 @@ class PasswordManager:
             try:
                 vault.unlock(passphrase)
                 self._load_into_memory()
+                self._migrate_legacy_passwords()
                 self._unlocked = True
             except ValueError:
                 self._unlocked = False
                 return
+
+    def _migrate_legacy_passwords(self):
+        """Migrate plaintext passwords.json into the encrypted vault, then shred it."""
+        import shutil
+
+        legacy_path = self.filename
+        if not legacy_path or not os.path.exists(legacy_path):
+            return
+        try:
+            with open(legacy_path, "r", encoding="utf-8") as f:
+                legacy = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            return  # nothing usable to migrate
+
+        if not isinstance(legacy, dict) or not legacy:
+            return
+
+        # Import entries into in-memory mirror (will be persisted on next _persist)
+        for site, entries in legacy.items():
+            if not isinstance(entries, list):
+                continue
+            self.passwords.setdefault(site, [])
+            for entry in entries:
+                if isinstance(entry, dict):
+                    self.passwords[site].append(entry)
+
+        # Persist merged data to encrypted vault
+        self._persist()
+
+        # Securely shred the plaintext file before deletion
+        try:
+            with open(legacy_path, "r+b") as f:
+                length = f.seek(0, 2)
+                f.seek(0)
+                f.write(os.urandom(length))
+                f.flush()
+                os.fsync(f.fileno())
+            os.remove(legacy_path)
+        except OSError:
+            pass  # best effort; file may be locked
 
     def _load_into_memory(self):
         self.passwords = {}

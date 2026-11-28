@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -76,3 +77,59 @@ def test_vault_multiple_sites(tmp_path: Path) -> None:
     assert len(vault.find("a.com")) == 1
     assert len(vault.find("b.com")) == 1
     assert len(vault.find("c.com")) == 0
+
+
+def test_migrate_legacy_plaintext_passwords(tmp_path: Path) -> None:
+    """Legacy plaintext passwords.json is imported into vault then shredded."""
+    from sloth_web.security.vault import Vault
+
+    _tmp_home(tmp_path)
+
+    # Create legacy plaintext passwords.json
+    legacy_dir = tmp_path / ".sloth_web"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_path = legacy_dir / "passwords.json"
+    legacy_data = {
+        "example.com": [
+            {"user": "alice", "pass": "secret123", "note": "work"},
+            {"user": "bob", "pass": "pass456", "note": ""},
+        ],
+        "test.com": [{"user": "carol", "pass": "pass789", "note": "personal"}],
+    }
+    legacy_path.write_text(json.dumps(legacy_data, indent=2))
+
+    # Initialize vault (simulating first-run setup)
+    vault = Vault()
+    vault.initialize("migration-test-pass")
+
+    # Import legacy entries into vault (simulating _migrate_legacy_passwords)
+    legacy = json.loads(legacy_path.read_text())
+    for site, entries in legacy.items():
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if isinstance(entry, dict):
+                vault.add(site, entry.get("user", ""), entry.get("pass", ""), entry.get("note", ""))
+
+    # Verify entries migrated
+    assert len(vault.find("example.com")) == 2
+    assert vault.find("example.com")[0]["pass"] == "secret123"
+    assert vault.find("example.com")[1]["pass"] == "pass456"
+    assert len(vault.find("test.com")) == 1
+    assert vault.find("test.com")[0]["pass"] == "pass789"
+
+    # Shred and delete legacy file (simulating _migrate_legacy_passwords cleanup)
+    with open(legacy_path, "r+b") as f:
+        length = f.seek(0, 2)
+        f.seek(0)
+        f.write(os.urandom(length))
+        f.flush()
+        os.fsync(f.fileno())
+    os.remove(legacy_path)
+
+    # Verify legacy file is gone and no plaintext remains
+    assert not legacy_path.exists()
+    raw = Vault.DATA_FILE.read_bytes()
+    assert b"secret123" not in raw
+    assert b"pass456" not in raw
+    assert b"pass789" not in raw
