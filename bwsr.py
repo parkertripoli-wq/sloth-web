@@ -378,20 +378,68 @@ class PasswordManager:
         # Mirror in-memory for call sites that read .passwords directly
         self.passwords = {}
 
+    def _prompt_passphrase(self, title: str, label: str) -> str | None:
+        """Prompt user for a passphrase via Qt dialog. Returns None if cancelled."""
+        from PyQt6.QtWidgets import QInputDialog, QApplication
+
+        app = QApplication.instance()
+        if app is None:
+            return None
+        text, ok = QInputDialog.getText(
+            None,
+            title,
+            label,
+            echo=QInputDialog.EchoMode.Password,
+        )
+        if not ok or not text:
+            return None
+        return text
+
     def _ensure_unlocked(self):
         if self._unlocked:
             return
-        # Derive a passphrase from a stable machine+user salt so the user
-        # is not prompted on every launch.  This is better than plaintext
-        # but not as strong as a user-supplied passphrase.
+        vault = self._vault
         try:
-            user = os.getlogin()
-        except OSError:
-            user = os.getenv("USERNAME", "user")
-        machine = f"{user}:{os.getenv('COMPUTERNAME', os.getenv('HOSTNAME', 'localhost'))}"
-        self._vault.unlock(machine)
-        self._load_into_memory()
-        self._unlocked = True
+            if vault.is_initialized():
+                # Prompt for existing passphrase
+                passphrase = self._prompt_passphrase(
+                    "Unlock Sloth Web Vault",
+                    "Enter your vault passphrase to access saved passwords:",
+                )
+                if passphrase is None:
+                    # User cancelled — vault stays locked
+                    self._unlocked = False
+                    return
+                vault.unlock(passphrase)
+            else:
+                # First run — prompt user to create a passphrase
+                passphrase = self._prompt_passphrase(
+                    "Set Up Sloth Web Vault",
+                    "Create a passphrase to encrypt your saved passwords:",
+                )
+                if passphrase is None:
+                    # User cancelled — vault stays locked
+                    self._unlocked = False
+                    return
+                vault.initialize(passphrase)
+            self._load_into_memory()
+            self._unlocked = True
+        except ValueError:
+            # Wrong passphrase — allow one retry
+            passphrase = self._prompt_passphrase(
+                "Unlock Sloth Web Vault",
+                "Incorrect passphrase. Try again:",
+            )
+            if passphrase is None:
+                self._unlocked = False
+                return
+            try:
+                vault.unlock(passphrase)
+                self._load_into_memory()
+                self._unlocked = True
+            except ValueError:
+                self._unlocked = False
+                return
 
     def _load_into_memory(self):
         self.passwords = {}

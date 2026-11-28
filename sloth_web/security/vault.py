@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import base64
+import hmac
+import hashlib
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -21,7 +23,9 @@ class Vault:
 
     SALT_FILE = Path.home() / ".sloth_web" / "vault.salt"
     DATA_FILE = Path.home() / ".sloth_web" / "vault.enc"
+    VERIFIER_FILE = Path.home() / ".sloth_web" / "vault.verify"
     ITERATIONS = 600_000
+    VERIFIER_INPUT = b"sloth-web-vault-verifier-v1"
 
     def __init__(self, passphrase: str | None = None):
         self._fernet: Fernet | None = None
@@ -40,14 +44,42 @@ class Vault:
         # Fernet requires a URL-safe base64-encoded 32-byte key
         return base64.urlsafe_b64encode(raw)
 
+    @staticmethod
+    def _compute_verifier(passphrase: str, salt: bytes) -> bytes:
+        """Compute HMAC-SHA256 of VERIFIER_INPUT using a key derived from passphrase+salt."""
+        key = Vault._derive_key(passphrase, salt)
+        # Use the Fernet key bytes (after b64decode) as HMAC key
+        hmac_key = base64.urlsafe_b64decode(key)
+        return hmac.new(hmac_key, Vault.VERIFIER_INPUT, hashlib.sha256).digest()
+
+    def is_initialized(self) -> bool:
+        """Return True if a passphrase has been set (verifier exists)."""
+        return self.VERIFIER_FILE.exists()
+
+    def initialize(self, passphrase: str) -> bool:
+        """Set up vault with a user-supplied passphrase. Fails if already initialized."""
+        if self.is_initialized():
+            raise RuntimeError("Vault already initialized — use unlock() instead")
+        self.SALT_FILE.parent.mkdir(parents=True, exist_ok=True)
+        salt = os.urandom(16)
+        self.SALT_FILE.write_bytes(salt)
+        verifier = self._compute_verifier(passphrase, salt)
+        self.VERIFIER_FILE.write_bytes(verifier)
+        # Derive and store the Fernet key
+        key = self._derive_key(passphrase, salt)
+        self._fernet = Fernet(key)
+        return True
+
     def unlock(self, passphrase: str) -> bool:
-        """Derive the Fernet key from passphrase + stored salt."""
+        """Derive the Fernet key from passphrase + stored salt, verify passphrase."""
         if not self.SALT_FILE.exists():
-            self.SALT_FILE.parent.mkdir(parents=True, exist_ok=True)
-            salt = os.urandom(16)
-            self.SALT_FILE.write_bytes(salt)
-        else:
-            salt = self.SALT_FILE.read_bytes()
+            raise RuntimeError("Vault not initialized — call initialize() first")
+        salt = self.SALT_FILE.read_bytes()
+        # Verify passphrase
+        expected_verifier = self.VERIFIER_FILE.read_bytes() if self.VERIFIER_FILE.exists() else None
+        computed_verifier = self._compute_verifier(passphrase, salt)
+        if expected_verifier is not None and not hmac.compare_digest(expected_verifier, computed_verifier):
+            raise ValueError("Incorrect passphrase")
         key = self._derive_key(passphrase, salt)
         self._fernet = Fernet(key)
         return True
