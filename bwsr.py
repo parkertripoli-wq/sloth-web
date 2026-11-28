@@ -6405,6 +6405,11 @@ class CRXInstaller:
                 shutil.rmtree(ext_out_dir, ignore_errors=True)
             os.makedirs(ext_out_dir, exist_ok=True)
             with zipfile.ZipFile(io.BytesIO(zip_data)) as zf:
+                # Secure extraction: validate each entry to prevent path traversal (Zip Slip)
+                for member in zf.namelist():
+                    target_path = os.path.normpath(os.path.join(ext_out_dir, member))
+                    if not target_path.startswith(os.path.normpath(ext_out_dir) + os.sep) and target_path != os.path.normpath(ext_out_dir):
+                        raise ValueError(f"CRX contains unsafe path: {member}")
                 zf.extractall(ext_out_dir)
             manifest_path = os.path.join(ext_out_dir, "manifest.json")
             if not os.path.isfile(manifest_path):
