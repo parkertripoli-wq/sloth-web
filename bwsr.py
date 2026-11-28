@@ -812,18 +812,41 @@ class UpdateManager:
 
         folder = os.path.dirname(dest)
         tmp = os.path.join(folder, ".sloth-update.py")
+        backup = dest + ".bak"
         try:
             with open(tmp, "wb") as f:
                 f.write(data)
-            compile(data.decode("utf-8", "replace"), dest, "exec")
+            # Verify strict UTF-8 before any replace
+            data.decode("utf-8")
+            compile(data.decode("utf-8"), dest, "exec")
+            # Create backup for rollback
+            try:
+                os.replace(dest, backup)
+            except OSError:
+                pass  # no existing file is fine
             os.replace(tmp, dest)
         except Exception as e:
+            # Rollback if we created a backup and the replace succeeded partially
             try:
-                os.remove(tmp)
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            try:
+                if os.path.exists(backup) and not os.path.exists(dest):
+                    os.replace(backup, dest)
+                elif os.path.exists(backup):
+                    os.remove(backup)
             except Exception:
                 pass
             QMessageBox.warning(self.parent, "Update failed", str(e))
             return
+        # Clean up backup on success
+        try:
+            if os.path.exists(backup):
+                os.remove(backup)
+        except Exception:
+            pass
         self.parent.log(f"Updated {os.path.basename(dest)}. Restarting.", notify=True)
         python = sys.executable
         if sys.platform == "win32" and os.path.basename(python).lower() == "pythonw.exe":
