@@ -13,7 +13,7 @@ import hmac
 import hashlib
 from pathlib import Path
 
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
@@ -90,8 +90,12 @@ class Vault:
         try:
             data = self._fernet.decrypt(self.DATA_FILE.read_bytes())
             return json.loads(data)
-        except Exception:
-            return {}
+        except InvalidToken as exc:
+            # Wrong key or tampered data — surface to caller
+            raise RuntimeError(f"Failed to read vault: invalid or tampered data") from exc
+        except json.JSONDecodeError as exc:
+            # Corrupted JSON payload
+            raise RuntimeError(f"Failed to read vault: corrupted data") from exc
 
     def _write_encrypted(self, data: dict) -> None:
         if not self._fernet:
