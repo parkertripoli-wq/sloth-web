@@ -44,6 +44,8 @@ import sqlite3
 import glob
 import xml.etree.ElementTree as ET
 
+from sloth_web.security.vault import Vault
+
 __version__ = "3.2"
 
 SHORTCUTS = [
@@ -139,10 +141,9 @@ from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 
 # WebEngine MUST be imported after AA_ShareOpenGLContexts on Windows or it exits with no traceback.
 if sys.platform == "win32":
-    os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
         "--enable-gpu --ignore-gpu-blocklist --enable-gpu-rasterization "
-        "--enable-zero-copy --num-raster-threads=4 --disable-features=RendererCodeIntegrity"
+        "--enable-zero-copy --num-raster-threads=4"
     )
     try:
         import PyQt6 as _pyqt6
@@ -361,28 +362,152 @@ class SuggestionWorker(QThread):
         self.suggestions_ready.emit(res)
 
 class PasswordManager:
+    """Backward-compatible wrapper around Vault.
+
+    All password entries are encrypted at rest via Fernet (AES-128-GCM).
+    The public API matches the original plaintext PasswordManager so every
+    call site keeps working unchanged.
+    """
+
     def __init__(self, filename):
         self.filename = filename
-        loaded = self.load()
-        self.passwords = loaded if isinstance(loaded, dict) else {}
+        self._vault = Vault()
+        # Lazy-unlock: vault is unlocked on first use via _ensure_unlocked()
+        self._unlocked = False
+        # Mirror in-memory for call sites that read .passwords directly
+        self.passwords = {}
 
-    def load(self):
+    def _prompt_passphrase(self, title: str, label: str) -> str | None:
+        """Prompt user for a passphrase via Qt dialog. Returns None if cancelled."""
+        from PyQt6.QtWidgets import QInputDialog, QApplication
+
+        app = QApplication.instance()
+        if app is None:
+            return None
+        text, ok = QInputDialog.getText(
+            None,
+            title,
+            label,
+            echo=QInputDialog.EchoMode.Password,
+        )
+        if not ok or not text:
+            return None
+        return text
+
+    def _ensure_unlocked(self):
+        if self._unlocked:
+            return
+        vault = self._vault
         try:
-            if os.path.exists(self.filename):
-                with open(self.filename, "r") as f:
-                    return json.load(f)
-        except Exception:
-            pass
-        return {}
+            if vault.is_initialized():
+                # Prompt for existing passphrase
+                passphrase = self._prompt_passphrase(
+                    "Unlock Sloth Web Vault",
+                    "Enter your vault passphrase to access saved passwords:",
+                )
+                if passphrase is None:
+                    # User cancelled — vault stays locked
+                    self._unlocked = False
+                    return
+                vault.unlock(passphrase)
+            else:
+                # First run — prompt user to create a passphrase
+                passphrase = self._prompt_passphrase(
+                    "Set Up Sloth Web Vault",
+                    "Create a passphrase to encrypt your saved passwords:",
+                )
+                if passphrase is None:
+                    # User cancelled — vault stays locked
+                    self._unlocked = False
+                    return
+                vault.initialize(passphrase)
+            self._load_into_memory()
+            self._migrate_legacy_passwords()
+            self._unlocked = True
+        except ValueError:
+            # Wrong passphrase — allow one retry
+            passphrase = self._prompt_passphrase(
+                "Unlock Sloth Web Vault",
+                "Incorrect passphrase. Try again:",
+            )
+            if passphrase is None:
+                self._unlocked = False
+                return
+            try:
+                vault.unlock(passphrase)
+                self._load_into_memory()
+                self._migrate_legacy_passwords()
+                self._unlocked = True
+            except ValueError:
+                self._unlocked = False
+                return
+
+    def _migrate_legacy_passwords(self):
+        """Migrate plaintext passwords.json into the encrypted vault, then shred it."""
+        import shutil
+
+        legacy_path = self.filename
+        if not legacy_path or not os.path.exists(legacy_path):
+            return
+        try:
+            with open(legacy_path, "r", encoding="utf-8") as f:
+                legacy = json.load(f)
+        except (json.JSONDecodeError, OSError):
+            return  # nothing usable to migrate
+
+        if not isinstance(legacy, dict) or not legacy:
+            return
+
+        # Import entries into in-memory mirror (will be persisted on next _persist)
+        for site, entries in legacy.items():
+            if not isinstance(entries, list):
+                continue
+            self.passwords.setdefault(site, [])
+            for entry in entries:
+                if isinstance(entry, dict):
+                    self.passwords[site].append(entry)
+
+        # Persist merged data to encrypted vault
+        self._persist()
+
+        # Securely shred the plaintext file before deletion
+        try:
+            with open(legacy_path, "r+b") as f:
+                length = f.seek(0, 2)
+                f.seek(0)
+                f.write(os.urandom(length))
+                f.flush()
+                os.fsync(f.fileno())
+            os.remove(legacy_path)
+        except OSError:
+            pass  # best effort; file may be locked
+
+    def _load_into_memory(self):
+        self.passwords = {}
+        for site, entries in self._vault._read_encrypted().items():
+            self.passwords[site] = entries
+
+    def _persist(self):
+        self._vault._write_encrypted(self.passwords)
 
     def save(self):
         try:
-            with open(self.filename, "w") as f:
-                json.dump(self.passwords, f, indent=2)
+            self._ensure_unlocked()
+            self._persist()
+        except OSError as exc:
+            print(f"[PasswordManager] write failed: {exc}")
+        except Exception as exc:  # pragma: no cover - unexpected
+            print(f"[PasswordManager] unexpected error: {exc}")
+
+    def load(self):
+        try:
+            self._ensure_unlocked()
+            return dict(self.passwords)
         except Exception:
-            pass
+            return {}
 
     def add_password(self, site, username, password, note=""):
+        self._ensure_unlocked()
         if not isinstance(self.passwords, dict):
             self.passwords = {}
         if site not in self.passwords:
@@ -393,12 +518,13 @@ class PasswordManager:
                 p["pass"] = password
                 if note:
                     p["note"] = note
-                self.save()
+                self._persist()
                 return
         val.append({"user": username, "pass": password, "note": note or "", "kind": "password"})
-        self.save()
+        self._persist()
 
     def add_passkey(self, site, username):
+        self._ensure_unlocked()
         if not isinstance(self.passwords, dict):
             self.passwords = {}
         if site not in self.passwords:
@@ -411,10 +537,11 @@ class PasswordManager:
             "kind": "passkey",
             "cred_id": cred,
         })
-        self.save()
+        self._persist()
         return cred
 
     def find_for_site(self, site):
+        self._ensure_unlocked()
         if not site:
             return []
         site = site.lower()
@@ -425,12 +552,14 @@ class PasswordManager:
         return out
 
     def delete_password(self, site, index):
+        self._ensure_unlocked()
         if site in self.passwords and index < len(self.passwords[site]):
             self.passwords[site].pop(index)
             if not self.passwords[site]:
                 del self.passwords[site]
-            self.save()
+            self._persist()
             return True
+        return False
         return False
 
 class MailManager:
@@ -697,15 +826,31 @@ class RuntimeDeps(QThread):
 
 
 class UpdateManager:
-    """Replace this .py from GitHub. Does not use the browser download box."""
+    """Replace this .py from GitHub. Does not use the browser download box.
+
+    All updates are verified with an Ed25519 signature before being
+    written to disk or executed. Unsigned or tampered payloads are rejected.
+    """
 
     SOURCE_URL = "https://raw.githubusercontent.com/parkertripoli-wq/sloth-web/refs/heads/main/bwsr.py"
+    SIG_URL = SOURCE_URL + ".sig"
+
+    # Ed25519 public key (base64) — rotated via the release process.
+    # Set to None until a real key is embedded; updates are rejected until then.
+    PUBLIC_KEY_B64: str | None = None
 
     def __init__(self, parent):
         self.parent = parent
         self.local_version = __version__
 
     def script_path(self):
+        """Locate this .py file for self-update.
+
+        Heuristic: sys.argv[0] then __file__.  For frozen executables
+        (PyInstaller) or installed packages this may be unreliable;
+        consider proper packaging (pip install) instead of in-place
+        self-replacement for production deployments.
+        """
         candidates = []
         if sys.argv and sys.argv[0]:
             candidates.append(os.path.abspath(sys.argv[0]))
@@ -724,7 +869,7 @@ class UpdateManager:
             if time.time() - last < 6 * 3600:
                 return
         try:
-            remote = self._fetch()
+            remote, signature = self._fetch()
         except Exception as e:
             if force:
                 QMessageBox.warning(self.parent, "Update Error", f"Could not download the update:\n{e}")
@@ -752,7 +897,7 @@ class UpdateManager:
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        self._install_bytes(remote)
+        self._install_bytes(remote, signature)
 
     def download_and_install(self, version=None):
         self.check_for_updates(force=True)
@@ -767,9 +912,22 @@ class UpdateManager:
         data = response.content
         if len(data) < 20000 or b"class Browser" not in data or b"PyQt6" not in data:
             raise RuntimeError("The file from GitHub does not look like Sloth Web.")
-        return data
 
-    def _install_bytes(self, data):
+        # NOTE: TLS certificate pinning is not implemented here; defense-in-depth
+        # is provided by Ed25519 signature verification in _verify_signature().
+        # A MITM cannot serve a malicious payload because the signature check
+        # would reject it before any code is written or executed.
+        sig_response = requests.get(
+            self.SIG_URL,
+            timeout=40,
+            headers={"User-Agent": "SlothWeb-Updater", "Cache-Control": "no-cache"},
+        )
+        sig_response.raise_for_status()
+        signature = sig_response.content
+
+        return data, signature
+
+    def _install_bytes(self, data, signature):
         dest = self.script_path()
         if not dest or not dest.lower().endswith(".py"):
             QMessageBox.warning(
@@ -778,26 +936,93 @@ class UpdateManager:
                 "Sloth Web could not find its own .py file to replace.\nRun it with: python bwsr.py",
             )
             return
+
+        # Verify Ed25519 signature before writing or executing anything
+        if not self._verify_signature(data, signature):
+            QMessageBox.warning(
+                self.parent,
+                "Update Rejected",
+                "Update signature verification failed.\n"
+                "The update payload was not signed with the trusted key or has been tampered with.\n"
+                "Installation aborted for your safety.",
+            )
+            self.parent.log("Update rejected: invalid signature.")
+            return
+
         folder = os.path.dirname(dest)
         tmp = os.path.join(folder, ".sloth-update.py")
+        backup = dest + ".bak"
         try:
             with open(tmp, "wb") as f:
                 f.write(data)
-            compile(data.decode("utf-8", "replace"), dest, "exec")
+            # Verify strict UTF-8 before any replace
+            data.decode("utf-8")
+            compile(data.decode("utf-8"), dest, "exec")
+            # Create backup for rollback
+            try:
+                os.replace(dest, backup)
+            except OSError:
+                pass  # no existing file is fine
             os.replace(tmp, dest)
         except Exception as e:
+            # Rollback if we created a backup and the replace succeeded partially
             try:
-                os.remove(tmp)
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            try:
+                if os.path.exists(backup) and not os.path.exists(dest):
+                    os.replace(backup, dest)
+                elif os.path.exists(backup):
+                    os.remove(backup)
             except Exception:
                 pass
             QMessageBox.warning(self.parent, "Update failed", str(e))
             return
+        # Clean up backup on success
+        try:
+            if os.path.exists(backup):
+                os.remove(backup)
+        except Exception:
+            pass
         self.parent.log(f"Updated {os.path.basename(dest)}. Restarting.", notify=True)
         python = sys.executable
         if sys.platform == "win32" and os.path.basename(python).lower() == "pythonw.exe":
             console = os.path.join(os.path.dirname(python), "python.exe")
             if os.path.exists(console):
                 python = console
+
+    def _verify_signature(self, code: bytes, sig: bytes) -> bool:
+        """Verify Ed25519 signature of the update payload.
+
+        Returns False if:
+        - No public key is configured (PUBLIC_KEY_B64 is None)
+        - The signature is invalid (InvalidSignature)
+        - The key is malformed (binascii.Error, ValueError)
+
+        Raises:
+            ImportError: if cryptography is not installed
+        """
+        if self.PUBLIC_KEY_B64 is None:
+            self.parent.log("Update rejected: no public key configured (PUBLIC_KEY_B64 is None).")
+            return False
+        try:
+            from cryptography.exceptions import InvalidSignature
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+            import base64
+            import binascii
+
+            raw = base64.b64decode(self.PUBLIC_KEY_B64)
+            pubkey = Ed25519PublicKey.from_public_bytes(raw)
+            pubkey.verify(sig, code)
+            return True
+        except InvalidSignature:
+            return False
+        except (binascii.Error, ValueError) as exc:
+            # Malformed base64 or wrong key length — configuration bug
+            self.parent.log(f"Update rejected: invalid public key config: {exc}")
+            return False
         flags = 0
         if sys.platform == "win32":
             flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -4219,7 +4444,7 @@ class SlothSchemeHandler(QWebEngineUrlSchemeHandler):
                         s = QWebEngineScript()
                         s.setSourceCode(r.text)
                         s.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
-                        s.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+                        s.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
                         s.setRunsOnSubFrames(True)
                         QWebEngineProfile.defaultProfile().scripts().insert(s)
                         
@@ -4769,7 +4994,7 @@ class CosmeticFilter(QWebEngineScript):
         super().__init__()
         self.setName("CosmeticFilter")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         css = """
             .adbox, .banner_ads, .adsbox, .textads, .video-ads, #masthead-ad, 
@@ -4823,7 +5048,7 @@ class ExoticImageScript(QWebEngineScript):
         super().__init__()
         self.setName("ExoticImageScript")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(True)
         self.setSourceCode(r"""
 (function(){
@@ -4960,7 +5185,7 @@ class ChromeStoreCloak(QWebEngineScript):
         super().__init__()
         self.setName("ChromeStoreCloak")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         ua = Platform.get_user_agent()
         plat = Platform.get_platform_string()
@@ -5234,7 +5459,7 @@ class PageCustomizerScript(QWebEngineScript):
         super().__init__()
         self.setName("PageCustomizerScript")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         js = """
         (function() {
@@ -5359,7 +5584,7 @@ class CustomScrollbarScript(QWebEngineScript):
         super().__init__()
         self.setName("CustomScrollbarScript")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         css = f"""
             ::-webkit-scrollbar {{
@@ -5406,7 +5631,7 @@ class CompatibilityPolyfill(QWebEngineScript):
         super().__init__()
         self.setName("CompatibilityPolyfill")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         js = """
         (function() {
@@ -5443,7 +5668,7 @@ class FingerprintProtectionScript(QWebEngineScript):
         super().__init__()
         self.setName("FingerprintProtection")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         js = """
         (function() {
@@ -5479,7 +5704,7 @@ class IpSpoofScript(QWebEngineScript):
         super().__init__()
         self.setName("IpSpoof")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         if not enabled:
             self.setSourceCode("(function(){})();")
@@ -5543,7 +5768,7 @@ class CursorInjectionScript(QWebEngineScript):
         super().__init__()
         self.setName("CursorInjection")
         self.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-        self.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
         self.setRunsOnSubFrames(False)
         
         cursors = {
@@ -6165,6 +6390,19 @@ class CRXInstaller:
         return manifest.get("options_ui", {}).get("page") or manifest.get("options_page") or ""
 
     @staticmethod
+    def _safe_extract(zf: zipfile.ZipFile, dest_dir: str) -> None:
+        """Safely extract all members of zipfile to dest_dir.
+        Mitigates zip slip (path traversal) attacks by validating that
+        every extracted path stays within dest_dir.
+        Raises ValueError if any member would escape dest_dir.
+        """
+        for member in zf.namelist():
+            target_path = os.path.abspath(os.path.join(dest_dir, member))
+            if not target_path.startswith(os.path.abspath(dest_dir) + os.sep) and target_path != os.path.abspath(dest_dir):
+                raise ValueError(f"CXR extraction blocked: path traversal attempt in '{member}'")
+        zf.extractall(dest_dir)
+
+    @staticmethod
     def install(crx_path, browser_ref=None):
         """Returns dict: ok, name, id, dir, popup, scripts, error."""
         result = {"ok": False, "name": "", "id": "", "dir": "", "popup": "", "scripts": [], "error": ""}
@@ -6180,7 +6418,7 @@ class CRXInstaller:
                 shutil.rmtree(ext_out_dir, ignore_errors=True)
             os.makedirs(ext_out_dir, exist_ok=True)
             with zipfile.ZipFile(io.BytesIO(zip_data)) as zf:
-                zf.extractall(ext_out_dir)
+                CRXInstaller._safe_extract(zf, ext_out_dir)
             manifest_path = os.path.join(ext_out_dir, "manifest.json")
             if not os.path.isfile(manifest_path):
                 # some CRXs nest one folder
@@ -6888,7 +7126,7 @@ class Browser(QMainWindow):
                         s.setName("sloth-js:" + name)
                         s.setSourceCode(code)
                         s.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
-                        s.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+                        s.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
                         s.setRunsOnSubFrames(True)
                         QWebEngineProfile.defaultProfile().scripts().insert(s)
                         count += 1
@@ -7617,7 +7855,7 @@ class Browser(QMainWindow):
             bridge = QWebEngineScript()
             bridge.setName("SlothPassBridge")
             bridge.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-            bridge.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+            bridge.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
             bridge.setRunsOnSubFrames(False)
             bridge.setSourceCode("window.slothPass={request:function(h){console.log('SLOTH_PASS_GET:'+(h||location.host));},save:function(u,p){console.log('SLOTH_PASS_SAVE:'+location.host+'::'+u+'::'+p);}};")
             profile.scripts().insert(bridge)
@@ -9249,7 +9487,7 @@ oLink.Save
             s.setName("sloth-ext:" + os.path.basename(ext_dir) + ":" + str(cs.get("js")))
             s.setSourceCode("\n".join(code_parts))
             s.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
-            s.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+            s.setWorldId(QWebEngineScript.ScriptWorldId.IsolatedWorld)
             s.setRunsOnSubFrames(bool(cs.get("all_frames")))
             try:
                 QWebEngineProfile.defaultProfile().scripts().insert(s)
@@ -10922,8 +11160,7 @@ if __name__ == "__main__":
             pass
         os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
         if sys.platform == "win32":
-            os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
-            os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-features=RendererCodeIntegrity")
+            os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "")
 
         config_path = os.path.join(os.path.expanduser("~"), ".sloth_web", "config.json")
         # Do not reuse old chromium_flags — they previously crashed Windows Chromium.
